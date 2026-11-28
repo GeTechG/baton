@@ -36,7 +36,8 @@ project turns on the land queue (`land`, below): then baton merges, gates and pu
   The project lead or an instance-wide `footprintApprovers` user can comment `делать`, `делай`, `Ок, делай`, or
   `go ahead`. While the latest comment from an authorized approver is an approval, it also covers subsequent requests
   within the same issue. Baton adds the requested paths to the existing footprint, clears that request's human hold,
-  and runs the issue when its normal blockers and overlap checks permit it.
+  and runs the issue when its normal blockers and overlap checks permit it. Baton checks for approval even if someone
+  has already removed the `needs-human` label.
 - **Agents:** one JSON file each (`name`, `model`, `description`, `instructions`) in `agents/` — `worker`, a
   project-independent worker that takes the process from the repo's `AGENTS.md`, and `orchestrator` — plus your own in
   `local/agents/` (gitignored; `agents` in `config.json` names another directory; a file with the same `name` replaces

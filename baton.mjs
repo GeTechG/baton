@@ -343,7 +343,6 @@ export function repoMap(paths, budget = 40000) {
   return [...new Set(paths.map((f) => f.split('/')[0]))].join('\n');
 }
 export function approvedFootprint(issue, comments, approvers, bot = CFG.agent.user) {
-  if (!issue.labels.includes(CFG.humanLabel)) return null;
   const requestId = Number(issue.properties?.['footprint-request']);
   const request = comments.find((c) => c.id === requestId && c.author === bot);
   const paths = list(request?.content.match(/^<!-- baton footprint: (.+?) -->$/m)?.[1]);
@@ -830,14 +829,13 @@ function tick() {
 
   // Resolve footprint requests only after the worker parked. The normal todo gate reserves the expanded footprint.
   for (const i of issues.filter((x) => x.status === 'todo' && x.properties?.['footprint-request'] && !alive(runs[x.identifier]))) {
-    if (!i.labels.includes(CFG.humanLabel)) {
-      i.properties = tj('issue', 'update', i.identifier, '--unset=footprint-request').properties;
-      continue;
-    }
     const p = projects[i.project_id];
     const approvers = [p.leadUserId, ...(CFG.footprintApprovers ?? [])];
     const approved = approvedFootprint(i, tj('comment', 'list', i.identifier, '--limit', '500'), approvers);
-    if (!approved) continue;
+    if (!approved) {
+      if (!i.labels.includes(CFG.humanLabel)) i.properties = tj('issue', 'update', i.identifier, '--unset=footprint-request').properties;
+      continue;
+    }
     const updated = tj('issue', 'update', i.identifier, `--set=footprint=${approved.join(',')}`,
       '--unset=footprint-request', `--remove-label=${CFG.humanLabel}`);
     Object.assign(i, { footprint: approved, properties: updated.properties, labels: updated.labels ?? [] });
