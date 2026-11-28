@@ -136,8 +136,12 @@ export function inboxSettings(path) {
 }
 export function runCommand(a, session, first, hooks, prompt, cfg = {}) {
   const model = a.model ? ['--model', a.model] : [];
-  if (a.provider === 'codex') return [...(cfg.codexCmd ?? ['codex', 'exec', '--approve-for-me']), '--json', ...hooks.codex, ...model, ...codexReasoning(a.codexEffort),
-    ...(first ? [] : ['resume', session]), '--', prompt];
+  if (a.provider === 'codex') {
+    const cmd = cfg.codexCmd ?? ['codex', 'exec', '--approve-for-me'];
+    const trust = cmd.includes('--trust') || cmd.includes('--ignore-user-config') ? [] : ['--trust'];
+    return [...cmd, ...trust, '--json', ...hooks.codex, ...model, ...codexReasoning(a.codexEffort),
+      ...(first ? [] : ['resume', session]), '--', prompt];
+  }
   return [...(cfg.cmd ?? ['claude', '-p', '--output-format', 'stream-json', '--verbose', '--permission-mode', 'auto']),
     ...model, first ? '--session-id' : '--resume', session, '--settings', hooks.claude, prompt];
 }

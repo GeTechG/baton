@@ -242,8 +242,10 @@ model name when switching providers. Set `codexEffort` in each agent's JSON prof
 The bundled Codex worker uses `gpt-6.2-sol` with `max` effort for new and resumed runs.
 The orchestrator uses `gpt-6.2-sol` with `medium` effort for both wave selection and footprint estimates.
 
-Claude workers use `agent.cmd` and Claude's session and hook flags. Codex workers use `codex exec --approve-for-me --json`
-in the issue worktree. Baton records the thread ID emitted by Codex and passes it to `exec resume` on the next run.
+Claude workers use `agent.cmd` and Claude's session and hook flags. Codex workers use `codex exec --approve-for-me --trust --json`
+in the issue worktree. On new and resumed runs, `--trust` saves project trust and enables its `.codex/config.toml`
+and MCP servers, including MCP commands outside the sandbox. Codex refuses `--trust` for an explicitly untrusted project.
+Baton records the thread ID emitted by Codex and passes it to `exec resume` on the next run.
 A transient startup failure keeps the saved thread ID for the next attempt. A missing thread, hand-off, provider switch or fresh start opens a new session. Both CLIs write to `state/logs/<KEY>.log`;
 `node watch.mjs <KEY>` and the tracker show their messages, tool calls (including Codex subagent calls), declined commands and failed patches.
 
@@ -254,6 +256,7 @@ workers. Codex remembers that choice across issue worktrees and asks again if th
 Until trusted, workers still read the issue at startup and are prompted to check it before hand-off.
 
 `agent.codexCmd` can override the Codex worker command prefix (default `["codex", "exec", "--approve-for-me"]`).
+Baton adds `--trust` to a custom prefix too, unless it already contains `--trust` or the incompatible `--ignore-user-config` flag.
 Use a Codex CLI that supports the flags above and a worker permission policy that allows the project's Git operations
 and access to the Lific server. For scheduling calls baton uses `codex` from PATH in a temporary directory with
 `--ephemeral --sandbox read-only --ignore-user-config`. It sends the prompt on stdin and reads the final answer on stdout.

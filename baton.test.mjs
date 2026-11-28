@@ -73,15 +73,23 @@ const hooks = inboxSettings("/tmp/a worker's hooks/inbox.cjs");
 test('worker commands isolate provider flags and resume the specific thread', () => {
   const a = { provider: 'codex', model: 'example' }, prompt = '-task with spaces';
   assert.deepEqual(runCommand(a, null, true, hooks, prompt),
-    ['codex', 'exec', '--approve-for-me', '--json', ...hooks.codex, '--model', 'example', '--', prompt]);
+    ['codex', 'exec', '--approve-for-me', '--trust', '--json', ...hooks.codex, '--model', 'example', '--', prompt]);
   assert.deepEqual(runCommand({ provider: 'codex' }, 'thread', false, hooks, prompt, { codexCmd: ['custom', 'exec'] }),
-    ['custom', 'exec', '--json', ...hooks.codex, 'resume', 'thread', '--', prompt]);
+    ['custom', 'exec', '--trust', '--json', ...hooks.codex, 'resume', 'thread', '--', prompt]);
   const claude = { provider: 'claude', model: 'opus' }, cfg = { cmd: ['wrapper'] };
   assert.deepEqual(runCommand(claude, 'uuid', true, hooks, prompt, cfg), ['wrapper', '--model', 'opus', '--session-id', 'uuid', '--settings', hooks.claude, prompt]);
   assert.ok(runCommand(claude, 'uuid', false, hooks, prompt, cfg).includes('--resume'));
   assert.ok(codexOneShot('example').includes('--ephemeral'));
+  assert.ok(!codexOneShot('example').includes('--trust'));
   assert.deepEqual(codexOneShot('example').slice(-3), ['--model', 'example', '-']);
   assert.ok(!codexOneShot().includes('--model'));
+});
+
+test('Codex worker trust respects explicit flags in a custom command prefix', () => {
+  const a = { provider: 'codex' };
+  const args = (flag) => runCommand(a, null, true, hooks, 'prompt', { codexCmd: ['codex', 'exec', flag] });
+  assert.equal(args('--trust').filter((arg) => arg === '--trust').length, 1);
+  assert.ok(!args('--ignore-user-config').includes('--trust'));
 });
 
 test('Codex effort follows the worker on resume and the orchestrator on scheduling calls', () => {
