@@ -217,14 +217,20 @@ test('a project lead or instance-wide approver can approve a pending footprint r
   assert.equal(approvedFootprint(issue, [lead, { ...request, author: 'maintainer' }], [1]), null);
   assert.equal(approvedFootprint(issue, [lead, { ...request, content: '' }], [1]), null);
   assert.equal(approvedFootprint({ ...issue, properties: {} }, [lead, request], [1]), null);
-  assert.equal(approvedFootprint({ ...issue, labels: [] }, [lead, request], [1]), null);
 });
 
-test('an approved expansion still waits for conflicting work', () => {
-  const waiting = { project_id: 1, blockedBy: [], labels: [], footprint: ['src/Parser.js', 'spec/parser/'] };
+test('an approved request survives early removal of needs-human and waits for conflicting work', () => {
+  const waiting = meta({ status: 'todo', project_id: 1, labels: [], properties: {
+    footprint: 'src/Parser.js, tests/', 'footprint-request': '20',
+  } });
+  const request = { id: 20, author: 'agent', content: '<!-- baton footprint: tests/, spec/parser/ -->' };
+  const lead = { id: 19, author: 'maintainer', user_id: 1, content: 'делай' };
+  assert.equal(approvedFootprint(waiting, [request], [1]), null);
+  const footprint = approvedFootprint(waiting, [request, lead], [1]);
+  assert.deepEqual(footprint, ['src/Parser.js', 'tests/', 'spec/parser/']);
   const held = { project_id: 1, identifier: 'APP-52', footprint: ['spec/'] };
-  assert.equal(whyNot(waiting, [held], () => ''), 'footprint overlaps APP-52');
-  assert.equal(whyNot(waiting, [], () => ''), null);
+  assert.equal(whyNot({ ...waiting, footprint }, [held], () => ''), 'footprint overlaps APP-52');
+  assert.equal(whyNot({ ...waiting, footprint }, [], () => ''), null);
 });
 
 test('first prompt: the agent instructions and the issue; project guidance only when the project has it', () => {
