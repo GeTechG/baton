@@ -96,6 +96,20 @@ function codexReset(message, now) {
   date.setHours(Number(m[4]) % 12 + (m[6].toUpperCase() === 'PM' ? 12 : 0), Number(m[5]), 0, 0);
   return date.getTime() > now ? date.getTime() : null;
 }
+// agy error messages may carry an ISO timestamp or a relative reset duration ("resets in 2h 11m").
+function agyReset(message, now) {
+  const iso = /\b(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2})?(?:Z|[+-]\d{2}:?\d{2}))\b/.exec(message);
+  if (iso) {
+    const at = Date.parse(iso[1]);
+    if (Number.isFinite(at) && at > now) return at;
+  }
+  const rel = /(?:resets?|try again|retry)\s+in\s+(?:(\d+)\s*d(?:ays?)?\s*,?\s*)?(?:(\d+)\s*h(?:ours?|rs?)?\s*,?\s*)?(?:(\d+)\s*m(?:in(?:ute)?s?)?\s*,?\s*)?(?:(\d+)\s*s(?:ec(?:ond)?s?)?)?/i.exec(message);
+  if (rel) {
+    const ms = (((Number(rel[1] || 0) * 24 + Number(rel[2] || 0)) * 60 + Number(rel[3] || 0)) * 60 + Number(rel[4] || 0)) * 1000;
+    if (ms > 0) return now + ms;
+  }
+  return null;
+}
 // The part of an agent log one run wrote -> when the account's usage limit it ran into resets (ms), or null if it did
 // not run into one. Claude Code ends such a run with a result `usage_limit_reached`, after a rejected rate_limit_event
 // that carries the reset (s); without that event, 15 minutes.
@@ -103,6 +117,8 @@ export function limitedUntil(text, now, sameTimezone = true) {
   const es = text.split('\n').map((l) => try_(() => JSON.parse(l))).filter(Boolean);
   const quota = es.find((e) => e.type === 'turn.failed' && /you['’]ve hit your usage limit|usage_limit_reached|your workspace is out of credits|you hit your spend cap set (?:in|by the owner of) your workspace/i.test(e.error?.message));
   if (quota) return (sameTimezone ? codexReset(quota.error.message, now) : null) ?? now + 15 * 60_000;
+  const agyQuota = es.find((e) => e.event === 'result' && e.result?.status === 'ERROR' && /\bresource_exhausted\b|quota\s+(?:exceeded|exhausted|reached|limit)|usage\s+limit|rate\s+limit\s+(?:exceeded|reached)|out\s+of\s+(?:quota|credits)|insufficient\s+quota/i.test(e.result?.error ?? ''));
+  if (agyQuota) return agyReset(agyQuota.result.error, now) ?? now + 15 * 60_000;
   if (!es.some((e) => e.type === 'result' && e.api_error === 'usage_limit_reached')) return null;
   const at = es.filter((e) => e.type === 'rate_limit_event' && e.rate_limit_info?.status === 'rejected').map((e) => e.rate_limit_info.resetsAt * 1000);
   return at.length ? Math.max(...at) : now + 15 * 60_000;
@@ -119,7 +135,7 @@ export const holder = (i, r, dflt = 'worker') => i.agent ?? r?.agent ?? dflt;
 // Bundled profiles carry provider-specific model defaults. A local profile may name its model directly.
 export function profile(a, fallback = 'claude') {
   const provider = a.provider ?? fallback;
-  if (!['claude', 'codex'].includes(provider)) throw new Error(`unknown agent provider "${provider}"`);
+  if (!['claude', 'codex', 'agy'].includes(provider)) throw new Error(`unknown agent provider "${provider}"`);
   return { ...a, provider, model: typeof a.model === 'string' ? a.model : a.model?.[provider] };
 }
 // Existing runs from before provider selection belong to Claude Code.
@@ -132,6 +148,12 @@ export function inboxSettings(path) {
   return {
     claude: JSON.stringify({ hooks: Object.fromEntries(inboxEvents.map((e) => [e, [{ hooks: [{ type: 'command', command }] }]])) }),
     codex: inboxEvents.flatMap((e) => ['-c', `hooks.${e}=[{hooks=[{type="command",command=${JSON.stringify(command + ' codex')}}]}]`]),
+    agy: JSON.stringify({
+      'baton-inbox': {
+        PreInvocation: [{ type: 'command', command: `${command} agy` }],
+        Stop: [{ type: 'command', command: `${command} agy` }],
+      },
+    }, null, 2),
   };
 }
 export function runCommand(a, session, first, hooks, prompt, cfg = {}) {
@@ -142,17 +164,34 @@ export function runCommand(a, session, first, hooks, prompt, cfg = {}) {
     return [...cmd, ...trust, '--json', ...hooks.codex, ...model, ...codexReasoning(a.codexEffort),
       ...(first ? [] : ['resume', session]), '--', prompt];
   }
+  if (a.provider === 'agy') {
+    const cmd = cfg.agyCmd ?? ['agy', '--dangerously-skip-permissions'];
+    const effort = a.agyEffort ? ['--effort', a.agyEffort] : [];
+    return [...cmd, '--output-format', 'stream-json', '--disable-slash-commands', ...model, ...effort,
+      ...(first ? [] : ['--conversation', session]), `--print=${prompt}`];
+  }
   return [...(cfg.cmd ?? ['claude', '-p', '--output-format', 'stream-json', '--verbose', '--permission-mode', 'auto']),
     ...model, first ? '--session-id' : '--resume', session, '--settings', hooks.claude, prompt];
 }
+const UUID = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
 // Codex assigns the thread id. Only the current run's own startup event may select the next session.
 export function codexThread(log, previous = null) {
   for (const line of log.split('\n')) {
     if (line.startsWith('Error: thread/resume:') && line.includes(`no rollout found for thread id ${previous} `)) return null;
     const e = try_(() => JSON.parse(line));
-    if (e?.type === 'thread.started' && typeof e.thread_id === 'string' && /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(e.thread_id)) return e.thread_id;
+    if (e?.type === 'thread.started' && typeof e.thread_id === 'string' && UUID.test(e.thread_id)) return e.thread_id;
   }
   // A transient startup error leaves the saved thread usable. A deleted rollout needs a fresh start.
+  return previous;
+}
+// agy assigns the conversation id in its init event; an error result echoes the missing id, so ignore it there.
+export function agySession(log, previous = null) {
+  for (const line of log.split('\n')) {
+    if (previous && line.includes(`conversation "${previous}" not found`)) return null;
+    const e = try_(() => JSON.parse(line));
+    if (previous && e?.event === 'result' && e.result?.status === 'ERROR' && e.result?.error?.includes(`conversation "${previous}" not found`)) return null;
+    if (e?.event === 'init' && typeof e.conversation_id === 'string' && UUID.test(e.conversation_id)) return e.conversation_id;
+  }
   return previous;
 }
 // The config's projects that baton's own tracker identity does not see (listed = `project list` names). Lific hides such
@@ -315,10 +354,19 @@ export function news(comments, since, mark, bot = CFG.agent.user) {
 }
 // Claim the inbox once, even if two tools complete together. Subagents leave it to the issue's main agent.
 export const inboxHook = (node) => `#!${node}
-const fs = require('fs'), f = process.env.BATON_INBOX, read = f + '.read.' + process.pid;
+const fs = require('fs'), f = process.env.BATON_INBOX, read = f + '.read.' + process.pid, agy = process.argv[2] === 'agy';
 let s = ''; process.stdin.on('data', (d) => (s += d)).on('end', () => {
   let event;
-  try { event = JSON.parse(s); } catch { return; }
+  try { event = JSON.parse(s); } catch { if (agy) console.log('{}'); return; }
+  if (agy) {
+    const ev = event.hookEventName, sub = event.rootConversationId && event.conversationId && event.conversationId !== event.rootConversationId;
+    if (!f || sub || !['PreInvocation', 'Stop'].includes(ev)) { console.log('{}'); return; }
+    try { fs.renameSync(f, read); } catch (e) { if (e.code === 'ENOENT') { console.log('{}'); return; } throw e; }
+    const message = fs.readFileSync(read, 'utf8'); fs.rmSync(read);
+    console.log(JSON.stringify(ev === 'Stop' ? { decision: 'continue', reason: message }
+      : { injectSteps: [{ systemMessage: { systemMessage: message } }] }));
+    return;
+  }
   if (!f || event.agent_id || !['PostToolUse', 'Stop'].includes(event.hook_event_name)) return;
   try { fs.renameSync(f, read); } catch (e) { if (e.code === 'ENOENT') return; throw e; }
   const message = fs.readFileSync(read, 'utf8'); fs.rmSync(read);
@@ -536,10 +584,10 @@ function watchTab(key, r) {
 function start(p, i, runs, a) {
   // Another agent on the issue = a new session in the same worktree; so is a session that never started.
   const r = runs[i.identifier] ??= { n: 0 }, handed = !sameAgent(r, a);
-  const first = handed || !(a.provider === 'codex' ? r.session : sessionFile(r));
+  const first = handed || !(a.provider === 'claude' ? sessionFile(r) : r.session);
   if (handed) Object.assign(r, { agent: a.name, n: 0 });
   r.provider = a.provider;
-  if (first) r.session = a.provider === 'codex' ? null : randomUUID();
+  if (first) r.session = a.provider === 'claude' ? randomUUID() : null;
   if (!(r.wt ??= worktree(p, i.identifier))) { delete runs[i.identifier]; i.labels.push(CFG.humanLabel); return; } // parked on the next tick
   const prompt = (first ? firstPrompt(a, p, i)
     : `Continue issue ${i.identifier}: read its new comments and its labels first.`) + `\n\n${footprintPolicy(p)}\n\n${reportPolicy}`;
@@ -550,7 +598,7 @@ function start(p, i, runs, a) {
   const logFile = `${DIR}/logs/${i.identifier}.log`, out = openSync(logFile, 'a');
   r.pos ??= statSync(logFile).size; // an earlier life of this issue (before a fresh restart) is already forwarded
   r.from = statSync(logFile).size; // where this run's part of the log starts (limitedUntil)
-  const guidance = a.provider === 'codex' ? `\nRead the latest comments with lific comment list ${i.identifier} before handing off or closing the issue.` : '';
+  const guidance = a.provider !== 'claude' ? `\nRead the latest comments with lific comment list ${i.identifier} before handing off or closing the issue.` : '';
   const [bin, ...args] = runCommand(a, r.session, first, HOOKS, prompt + guidance, CFG.agent);
   const child = spawn(bin, args, { cwd: r.wt, detached: true, stdio: ['ignore', out, out],
     env: agentEnv(process.env, { LIFIC_URL: CFG.lific.url, PATH: agentPath(`${DIR}/bin`, r.wt, process.env.PATH), BATON_INBOX: inbox(i.identifier),
@@ -598,16 +646,21 @@ function restartFresh(p, i, runs) {
 
 // argv of a one-shot model call (footprint, orchestrator): no tools and no MCP servers, so the one turn is the answer.
 // With tools the model may spend it on a look around and `claude -p` exits 1 with "Reached max turns".
+const agyOneShotSettings = JSON.stringify({ agentMode: '', toolPermission: 'strict',
+  permissions: { deny: ['command(*)', 'write_file(*)', 'read_file(*)', 'mcp(*)', 'read_url(*)', 'execute_url(*)'] } });
 export const oneShot = (model) => ['-p', '--model', model, '--max-turns', '1', '--tools', '', '--strict-mcp-config'];
 export const codexOneShot = (model, effort) => ['exec', '--ephemeral', '--skip-git-repo-check', '--sandbox', 'read-only', '--ignore-user-config',
   '--disable', 'shell_tool', '--disable', 'multi_agent', '--disable', 'apps', '--disable', 'view_image', '--disable', 'goals',
   '-c', 'web_search="disabled"', ...codexReasoning(effort), ...(model ? ['--model', model] : []), '-'];
+export const agyOneShot = (model, effort) => ['--input-format', 'text', '--output-format', 'text', '--disable-slash-commands',
+  '--print-timeout', '120s', '--settings', agyOneShotSettings, ...(model ? ['--model', model] : []), ...(effort ? ['--effort', effort] : [])];
 function ask(provider, model, prompt, effort) {
   const opts = { input: prompt, encoding: 'utf8', stdio: ['pipe', 'pipe', 'pipe'] };
   if (provider === 'claude') return execFileSync('claude', oneShot(model), opts);
   // Scheduling prompts contain the context they need. Keep checkout instructions and project MCP servers out.
   const cwd = mkdtempSync(resolve(tmpdir(), 'baton-plan-'));
-  try { return execFileSync('codex', codexOneShot(model, effort), { ...opts, cwd, timeout: 120_000 }); }
+  const [bin, args] = provider === 'agy' ? ['agy', agyOneShot(model, effort)] : ['codex', codexOneShot(model, effort)];
+  try { return execFileSync(bin, args, { ...opts, cwd, timeout: 120_000 }); }
   finally { rmSync(cwd, { recursive: true, force: true }); }
 }
 function estimateFootprint(p, i, o) { // bounded, fresh LLM call; persisted on the issue
@@ -615,7 +668,8 @@ function estimateFootprint(p, i, o) { // bounded, fresh LLM call; persisted on t
   const prompt = `Repo paths:\n${files}\n\nTask:\n${i.title}\n${i.description ?? ''}\n\n${p.footprintHint ?? ''}\n` +
     'Reply with ONLY a comma-separated list of repo paths this task will create or edit.';
   const provider = o?.provider ?? CFG.provider ?? 'claude';
-  const out = ask(provider, provider === 'claude' ? 'haiku' : o?.model, prompt, o?.codexEffort).trim(); // stdin: argv has a size limit
+  const effort = provider === 'codex' ? o?.codexEffort : provider === 'agy' ? o?.agyEffort : undefined;
+  const out = ask(provider, provider === 'claude' ? 'haiku' : o?.model, prompt, effort).trim(); // stdin: argv has a size limit
   const fp = list(out);
   t('issue', 'update', i.identifier, `--set=footprint=${fp.join(', ')}`);
   log(null, 'footprint', i.identifier, fp.join(', '));
@@ -652,7 +706,8 @@ function orchestrate(projects, issues, waiting, agents, o, runs, statusOf, room)
     'A linked duplicate marked cancelled is resolved, even if an older comment asks for a decision about it. ' +
     'For a separate human decision about an obsolete or unclear task, use `<KEY> human: <why>`. Use the duplicate form for all suspected duplicates. ' +
     'If you start nothing and add no such line, reply with one line saying why.';
-  return ask(o.provider, o.model || (o.provider === 'claude' ? 'sonnet' : null), prompt, o.codexEffort);
+  const effort = o.provider === 'codex' ? o.codexEffort : o.provider === 'agy' ? o.agyEffort : undefined;
+  return ask(o.provider, o.model || (o.provider === 'claude' ? 'sonnet' : null), prompt, effort);
 }
 
 // ---- p.milestone: one job at a time per project, detached under `timeout`: the milestone in a clean worktree at
@@ -867,6 +922,7 @@ function tick() {
   for (const [key, r] of Object.entries(runs).filter(([, x]) => x.from != null && !alive(x))) {
     const output = try_(() => readFileSync(`${DIR}/logs/${key}.log`).subarray(r.from).toString('utf8')) ?? '';
     if (r.provider === 'codex') r.session = codexThread(output, r.session);
+    else if (r.provider === 'agy') r.session = agySession(output, r.session);
     const until = limitedUntil(output, Date.now(), !process.env.AGENT_TZ || process.env.AGENT_TZ === process.env.TZ);
     if (until) { r.n = Math.max(0, r.n - 1); limit = Math.max(limit, until); log(null, 'limit', key, 'run not counted, agents wait until', new Date(limit).toISOString().slice(11, 16), 'UTC'); }
     delete r.from; saveRuns(runs);
@@ -951,6 +1007,11 @@ function agentBin() {
   writeFileSync(`${DIR}/bin/baton-inbox.cjs`, inboxHook(process.execPath)); chmodSync(`${DIR}/bin/baton-inbox.cjs`, 0o755);
   // Open /hooks under the same session flags as a worker so Codex can remember trust for just these handlers.
   writeFileSync(`${DIR}/bin/review-codex-hooks`, `#!/bin/sh\nexec codex ${HOOKS.codex.map(shellArg).join(' ')} "$@"\n`, { mode: 0o755 });
+  mkdirSync(`${DIR}/agy-inbox`, { recursive: true });
+  writeFileSync(`${DIR}/agy-inbox/plugin.json`, JSON.stringify({ name: 'baton-inbox', displayName: 'Baton Inbox', version: '1.0.0',
+    description: 'Delivers live baton issue comments to running agy workers.' }, null, 2));
+  writeFileSync(`${DIR}/agy-inbox/hooks.json`, HOOKS.agy);
+  writeFileSync(`${DIR}/bin/install-agy-hooks`, `#!/bin/sh\nexec agy plugin install ${shellArg(`${DIR}/agy-inbox`)} "$@"\n`, { mode: 0o755 });
 }
 const loop = async () => {
   for (; ; await new Promise((r) => setTimeout(r, CFG.tickSec * 1000))) {

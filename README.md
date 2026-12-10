@@ -51,17 +51,17 @@ project turns on the land queue (`land`, below): then baton merges, gates and pu
   move: baton starts it again whenever its process has ended, parks it back to `todo` (it is offered again in the next
   wave) while it waits on a blocker or a human, and after `maxRuns` (default 3) runs of one agent in a row with nothing
   to show adds `needs-human` instead of burning tokens. A run the account's usage limit cut off (Claude Code's
-  `usage_limit_reached` or a Codex turn that reports its usage limit) does not count; no agent and no wave starts until the reported reset, or for 15 minutes when no usable reset time is available (including a Codex worker with a separate `AGENT_TZ` setting) (`bridge.log`:
+  `usage_limit_reached`, a Codex turn that reports its usage limit, or an Antigravity CLI quota error) does not count; no agent and no wave starts until the reported reset, or for 15 minutes when no usable reset time is available (including a Codex worker with a separate `AGENT_TZ` setting) (`bridge.log`:
   `limit <KEY> run not counted, agents wait until <time>`, UTC like the rest of the log). When the issue closes, baton removes its worktree and first stops
   every process still running in it (cwd inside the worktree or a path into it on the command line: the agent's
   background commands, dev servers): SIGTERM, SIGKILL 3 s later; `bridge.log` says `cleanup <KEY> killed <n>`.
   The local branch the worktree had checked out (it lives in the shared checkout) goes too, once `origin/<base>` contains it;
   an unmerged one stays.
   **Talking to a running agent:** comment on its issue. Each tick, baton queues new comments in `state/inbox/<KEY>`
-  and logs `tell <KEY> <n> comment`. The main worker's `PostToolUse` hook delivers queued comments after a tool call.
+  and logs `tell <KEY> <n> comment`. The main worker's `PostToolUse` (or `PreInvocation` for `agy`) hook delivers queued comments after a tool call or before a model invocation.
   Its `Stop` hook can keep the turn open to handle a comment. Claude Code loads these hooks with `--settings`;
-  for Codex, trust the two hooks as described under *Choosing Claude Code or Codex*. A worker reads comments
-  made between runs when it starts. Codex also gets a reminder to check the issue before hand-off or closure. All agents share one tracker
+  for Codex and Antigravity CLI, install or trust the hooks as described under *Choosing Claude Code, Codex, or Antigravity CLI*. A worker reads comments
+  made between runs when it starts. Codex and `agy` workers also get a reminder to check the issue before hand-off or closure. All agents share one tracker
   user, so a run's own comments are told apart by a mark: baton's `lific` wrapper appends `<!-- baton <KEY> run <n> -->`
   (`$BATON_RUN`) to the content of every `comment add` of the run. A comment by the agent of another issue (or an earlier
   run of this one) reaches the run like a person's.
@@ -226,41 +226,49 @@ that names no stage (a timeout is exit 124, a failed `setup`) files one issue wi
 one filed is closed. Logs and state: `state/milestones/`, `state/milestones.json`;
 `bridge.log` has a `milestone <KEY> run|red|green|bisect|filed` line for each step.
 
-## Choosing Claude Code or Codex
+## Choosing Claude Code, Codex, or Antigravity CLI
 
-Claude Code is the default. To use Codex for the bundled worker, wave selection and footprint estimates, install the
-Codex CLI, authenticate it as the OS user that runs baton, and add this top-level entry to `config.json`:
+Claude Code is the default. To use Codex or Antigravity CLI (`agy`) for the bundled worker, wave selection and footprint estimates, install the
+selected CLI, authenticate it as the OS user that runs baton, and add this top-level entry to `config.json`:
 
 ```json
 "provider": "codex"
 ```
 
-To mix providers, set `"provider": "codex"` or `"provider": "claude"` in an individual agent's JSON file. For example,
-copy `agents/worker.json` to `local/agents/worker.json` and add `"provider": "codex"` to run that worker with Codex.
+(or `"provider": "agy"`).
+
+To mix providers, set `"provider": "codex"`, `"provider": "agy"`, or `"provider": "claude"` in an individual agent's JSON file. For example,
+copy `agents/worker.json` to `local/agents/worker.json` and add `"provider": "agy"` to run that worker with Antigravity CLI.
 The orchestrator's provider handles both wave selection and footprint estimation. Local profiles can specify `model`
 as a model name for the selected provider, or as an object keyed by provider. Check any local profiles with a fixed
-model name when switching providers. Set `codexEffort` in each agent's JSON profile to choose its reasoning effort.
-The bundled Codex worker uses `gpt-6.2-sol` with `max` effort for new and resumed runs.
-The orchestrator uses `gpt-6.2-sol` with `medium` effort for both wave selection and footprint estimates.
+model name when switching providers. Set `codexEffort` or `agyEffort` in each agent's JSON profile to choose its reasoning effort
+(for `agy`, use `agyEffort` only with a base model slug — `agy` rejects `--effort` alongside an effort-suffixed slug such as `gemini-4-neon-high`).
+The bundled Codex worker uses `gpt-6.2-sol` with `high` effort for new and resumed runs; the orchestrator uses `gpt-6.2-sol` with `medium` effort.
+The bundled `agy` worker uses `gemini-4-neon-high`, and the orchestrator uses `gemini-4-carbon-medium` for both wave selection and footprint estimates.
 
 Claude workers use `agent.cmd` and Claude's session and hook flags. Codex workers use `codex exec --approve-for-me --trust --json`
 in the issue worktree. On new and resumed runs, `--trust` saves project trust and enables its `.codex/config.toml`
 and MCP servers, including MCP commands outside the sandbox. Codex refuses `--trust` for an explicitly untrusted project.
 Baton records the thread ID emitted by Codex and passes it to `exec resume` on the next run.
-A transient startup failure keeps the saved thread ID for the next attempt. A missing thread, hand-off, provider switch or fresh start opens a new session. Both CLIs write to `state/logs/<KEY>.log`;
-`node watch.mjs <KEY>` and the tracker show their messages, tool calls (including Codex subagent calls), declined commands and failed patches.
+Antigravity CLI workers use `agy --dangerously-skip-permissions --output-format stream-json --disable-slash-commands`
+(override the command prefix with `agent.agyCmd`, default `["agy", "--dangerously-skip-permissions"]`); baton records
+the `conversation_id` emitted by `init` and passes it to `--conversation` on the next run.
+A transient startup failure keeps the saved thread or conversation ID for the next attempt. A missing session, hand-off, provider switch or fresh start opens a new session. Every CLI writes to `state/logs/<KEY>.log`;
+`node watch.mjs <KEY>` and the tracker show their messages, tool calls (including Codex subagent calls and `agy` steps), declined commands and failed patches.
 
-For live comments, after baton starts, run `state/bin/review-codex-hooks` as the worker's OS user with the same
+For live comments in Codex, after baton starts, run `state/bin/review-codex-hooks` as the worker's OS user with the same
 `CODEX_HOME` (use your `stateDir` if customized). Open `/hooks`, trust the two `baton-inbox.cjs codex` handlers
 for `PostToolUse` and `Stop`, then exit. The launcher supplies the same hook definitions as new and resumed
 workers. Codex remembers that choice across issue worktrees and asks again if the definitions change.
-Until trusted, workers still read the issue at startup and are prompted to check it before hand-off.
+For live comments in Antigravity CLI, after baton starts, run `state/bin/install-agy-hooks` as the worker's OS user
+to install the generated `state/agy-inbox` plugin (`agy plugin install state/agy-inbox`), which registers `PreInvocation` and `Stop` hooks calling `baton-inbox.cjs agy`.
+Until hooks are trusted/installed, workers still read the issue at startup and are prompted to check it before hand-off.
 
 `agent.codexCmd` can override the Codex worker command prefix (default `["codex", "exec", "--approve-for-me"]`).
 Baton adds `--trust` to a custom prefix too, unless it already contains `--trust` or the incompatible `--ignore-user-config` flag.
-Use a Codex CLI that supports the flags above and a worker permission policy that allows the project's Git operations
+Use a CLI that supports the flags above and a worker permission policy that allows the project's Git operations
 and access to the Lific server. For scheduling calls baton uses `codex` from PATH in a temporary directory with
-`--ephemeral --sandbox read-only --ignore-user-config`. It sends the prompt on stdin and reads the final answer on stdout.
+`--ephemeral --sandbox read-only --ignore-user-config` (or `agy` with `--input-format text --output-format text --disable-slash-commands --print-timeout 120s` and strict tool-denying `--settings`). Both send the prompt on stdin and read the final answer on stdout.
 Nothing project-specific lives in this repo: `config.json`, `.env` and `local/` are gitignored.
 
 ## Agent skill

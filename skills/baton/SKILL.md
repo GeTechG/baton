@@ -99,9 +99,9 @@ Label names and the wave size are configurable in baton's `config.json`; the nam
 ## Talking to an agent at work
 
 Comment on the issue with `lific comment add <KEY> --content=...`. Baton queues new comments for the running
-worker. In Claude Code and in Codex with baton's hooks trusted, the main agent sees the comment after a tool call
+worker. In Claude Code, in Codex with baton's hooks trusted, and in Antigravity CLI (`agy`) with baton's inbox plugin installed, the main agent sees the comment after a tool call, before the next model call,
 or when it tries to finish its turn. If you see `New comment on <KEY> while you work`, read it before continuing.
-Read comments made between runs at the start of the next run. Codex workers should also check
+Read comments made between runs at the start of the next run. Codex and `agy` workers should also check
 `lific comment list <KEY>` before handing off or closing the issue. Your own comments get a hidden
 `<!-- baton <KEY> run <n> -->` line from the `lific` wrapper; leave it be, you need not add it yourself.
 

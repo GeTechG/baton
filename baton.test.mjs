@@ -2,7 +2,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { list, overlaps, meta, whyNot, clashes, landDefer, notifyStep, repoMap, freshStep, runStep, limitedUntil, agentEnv, agentPath, tail, holder, snapshot, refuse, stillRefused, again, fixes, offer, slots, offered, said, team, picks, reason, oneShot, profile, sameAgent, runCommand, codexThread, codexOneShot, byBoard, footprintPolicy, approvedFootprint, firstPrompt, setup, reap, milestoneDue, landedWork, redStages, culprit, excerpt, fixIssue, landable, lateWork, landDue, probe, landStages, landCmd, bounced, news, inboxSettings, inboxHook, runMark, marked, lificWrapper, unseen, ownBranch, addTree } from './baton.mjs';
+import { list, overlaps, meta, whyNot, clashes, landDefer, notifyStep, repoMap, freshStep, runStep, limitedUntil, agentEnv, agentPath, tail, holder, snapshot, refuse, stillRefused, again, fixes, offer, slots, offered, said, team, picks, reason, oneShot, profile, sameAgent, runCommand, codexThread, codexOneShot, agySession, agyOneShot, byBoard, footprintPolicy, approvedFootprint, firstPrompt, setup, reap, milestoneDue, landedWork, redStages, culprit, excerpt, fixIssue, landable, lateWork, landDue, probe, landStages, landCmd, bounced, news, inboxSettings, inboxHook, runMark, marked, lificWrapper, unseen, ownBranch, addTree } from './baton.mjs';
 
 const issue = (key, props = {}, labels = [], project_id = 'app') => meta({ identifier: key, project_id, labels, status: 'todo',
   properties: { ...(props.fp == null ? {} : { footprint: props.fp }), ...(props.agent ? { agent: props.agent } : {}) }, blocked_by: props.bb });
@@ -58,12 +58,28 @@ test('Codex quota waits for the reported local reset or falls back to 15 minutes
   assert.equal(limitedUntil(hit('Try again at 11:00 AM.'), now, false), later);
 });
 
+test('agy quota waits for an ISO or relative reset or falls back to 15 minutes', () => {
+  const now = Date.parse('2026-12-10T14:00:00Z'), later = now + 15 * 60_000;
+  const hit = (error) => JSON.stringify({ event: 'result', result: { status: 'ERROR', error } });
+  assert.equal(limitedUntil(hit('RESOURCE_EXHAUSTED: quota exceeded, resets at 2026-12-10T17:03:30Z'), now), Date.parse('2026-12-10T17:03:30Z'));
+  assert.equal(limitedUntil(hit('Quota exhausted. Resets in 2h 11m 5s.'), now), now + ((2 * 60 + 11) * 60 + 5) * 1000);
+  assert.equal(limitedUntil(hit('Usage limit reached, retry in 1d 2h'), now), now + (26 * 60) * 60_000);
+  assert.equal(limitedUntil(hit('Rate limit exceeded; resets at 2026-12-10T13:00:00Z'), now), later);
+  assert.equal(limitedUntil(hit('Out of credits'), now), later);
+  assert.equal(limitedUntil(hit('invalid model selection'), now), null);
+  assert.equal(limitedUntil(JSON.stringify({ event: 'result', result: { status: 'SUCCESS', response: 'quota exceeded' } }), now), null);
+});
+
 test('provider selection keeps legacy profiles, picks the matching model and allows a per-agent override', () => {
   assert.deepEqual(profile({ model: 'opus' }), { provider: 'claude', model: 'opus' });
   assert.deepEqual(profile({ model: { claude: 'opus' } }, 'codex'), { provider: 'codex', model: undefined });
   assert.equal(profile({ provider: 'codex', model: { codex: 'example' } }, 'claude').model, 'example');
+  assert.equal(profile({ provider: 'agy', model: { agy: 'gemini-4-neon-high' } }, 'claude').model, 'gemini-4-neon-high');
+  assert.deepEqual(profile({ model: { claude: 'opus', agy: 'gemini-4-carbon-medium' } }, 'agy'), { provider: 'agy', model: 'gemini-4-carbon-medium' });
   assert.ok(sameAgent({ agent: 'worker' }, { name: 'worker', provider: 'claude' }));
   assert.ok(!sameAgent({ agent: 'worker' }, { name: 'worker', provider: 'codex' }));
+  assert.ok(!sameAgent({ agent: 'worker' }, { name: 'worker', provider: 'agy' }));
+  assert.ok(sameAgent({ agent: 'worker', provider: 'agy' }, { name: 'worker', provider: 'agy' }));
   assert.ok(!sameAgent({ agent: 'old', provider: 'codex' }, { name: 'worker', provider: 'codex' }));
   assert.throws(() => profile({}, 'other'), /unknown agent provider/);
 });
@@ -113,6 +129,34 @@ test('Codex gets its thread only from the startup event, including after a baton
   assert.equal(codexThread(`Error: thread/resume: thread/resume failed: no rollout found for thread id ${id} (code -32600)`, id), null);
 });
 
+test('agy worker commands, effort and one-shot calls isolate flags and resume by conversation id', () => {
+  const prompt = '-task with spaces';
+  assert.deepEqual(runCommand({ provider: 'agy', model: 'gemini-4-neon-high' }, null, true, hooks, prompt),
+    ['agy', '--dangerously-skip-permissions', '--output-format', 'stream-json', '--disable-slash-commands', '--model', 'gemini-4-neon-high', `--print=${prompt}`]);
+  assert.deepEqual(runCommand({ provider: 'agy', model: 'gemini-4-neon', agyEffort: 'high' }, 'conv-1', false, hooks, prompt, { agyCmd: ['custom-agy'] }),
+    ['custom-agy', '--output-format', 'stream-json', '--disable-slash-commands', '--model', 'gemini-4-neon', '--effort', 'high', '--conversation', 'conv-1', `--print=${prompt}`]);
+  const shot = agyOneShot('gemini-4-carbon-medium', 'medium');
+  assert.ok(shot.includes('--input-format') && shot[shot.indexOf('--input-format') + 1] === 'text');
+  assert.ok(shot.includes('--output-format') && shot[shot.indexOf('--output-format') + 1] === 'text');
+  assert.ok(shot.includes('--disable-slash-commands'));
+  assert.ok(!shot.includes('--dangerously-skip-permissions'));
+  assert.deepEqual(shot.slice(-4), ['--model', 'gemini-4-carbon-medium', '--effort', 'medium']);
+  const settings = JSON.parse(shot[shot.indexOf('--settings') + 1]);
+  assert.equal(settings.toolPermission, 'strict');
+  assert.ok(settings.permissions.deny.includes('command(*)') && settings.permissions.deny.includes('read_file(*)'));
+  assert.ok(!agyOneShot().includes('--model') && !agyOneShot().includes('--effort'));
+});
+
+test('agy gets its conversation id only from init and drops missing conversations', () => {
+  const id = '0199a213-81c0-7800-8aa1-bbab2a035a53';
+  assert.equal(agySession(['warning', JSON.stringify({ event: 'init', conversation_id: id }), '{"event":'].join('\n')), id);
+  assert.equal(agySession(JSON.stringify({ event: 'result', result: { status: 'ERROR', conversation_id: id } })), null);
+  assert.equal(agySession(JSON.stringify({ event: 'init', conversation_id: 'not-a-uuid' })), null);
+  assert.equal(agySession('startup failed', id), id);
+  assert.equal(agySession(`error: conversation "${id}" not found`, id), null);
+  assert.equal(agySession(JSON.stringify({ event: 'result', result: { conversation_id: id, status: 'ERROR', error: `conversation "${id}" not found` } }), id), null);
+});
+
 test('Codex events reach the tracker and both watch views, including failed commands and quota errors', async () => {
   const { say, detail } = await import('./watch.mjs');
   const item = (type, data) => JSON.stringify({ type, item: data });
@@ -133,6 +177,27 @@ test('Codex events reach the tracker and both watch views, including failed comm
   assert.equal(say(fail)[0].kind, 'error');
   assert.equal(limitedUntil(fail, 0), 900000);
   assert.equal(limitedUntil(answer, 0), null);
+});
+
+test('agy events reach the tracker and both watch views, including failed commands and errors', async () => {
+  const { say, detail } = await import('./watch.mjs');
+  const init = JSON.stringify({ event: 'init', conversation_id: 'abc', init: { model: 'gemini-4-neon-high' } });
+  const input = JSON.stringify({ event: 'step_update', step_update: { step_index: 0, state: 'DONE', step_type: 'user_input' } });
+  const delta = JSON.stringify({ event: 'step_update', step_update: { step_index: 1, state: 'ACTIVE', step_type: 'agent_response', text_delta: 'hel' } });
+  const cmdStart = JSON.stringify({ event: 'step_update', step_update: { step_index: 2, state: 'ACTIVE', step_type: 'tool', tool_name: 'run_command', tool_info: { name: 'run_command', parameters: { CommandLine: 'npm test' } } } });
+  const cmdFail = JSON.stringify({ event: 'step_update', step_update: { step_index: 2, state: 'DONE', step_type: 'tool', tool_name: 'run_command', tool_info: { name: 'run_command', output: 'Command exited with code 7.\n\nbad test' } } });
+  const cmdOk = JSON.stringify({ event: 'step_update', step_update: { step_index: 3, state: 'DONE', step_type: 'tool', tool_name: 'run_command', tool_info: { name: 'run_command', output: 'Command exited with code 0.\n\nok' } } });
+  const sub = JSON.stringify({ event: 'step_update', step_update: { step_index: 4, state: 'ACTIVE', step_type: 'tool', tool_name: 'invoke_subagent', subagent_info: { subagents: [{ type_name: 'research', role: 'Codebase Researcher' }] } } });
+  const ok = JSON.stringify({ event: 'result', result: { status: 'SUCCESS', response: 'all\ndone\n', num_turns: 2, duration_seconds: 120 } });
+  const err = JSON.stringify({ event: 'result', result: { status: 'ERROR', error: 'quota exceeded', num_turns: 0, duration_seconds: 0 } });
+  assert.deepEqual(tail(Buffer.from([init, input, delta, cmdStart, cmdFail, cmdOk, sub, ok, ''].join('\n')), 0).out,
+    ['run_command npm test', '✖ Command exited with code 7. bad test', 'invoke_subagent research: Codebase Researcher', 'all done']);
+  assert.deepEqual(say(cmdOk), []);
+  assert.deepEqual(detail(init), ['', '◆ session abc · gemini-4-neon-high']);
+  assert.deepEqual(detail(input), []);
+  assert.deepEqual(detail(ok), ['', '● all', '  done', '', '◆ success: 2 turns, 2 min']);
+  assert.deepEqual(detail(err), ['  ⎿ quota exceeded', '', '◆ error: 0 turns, 0 min']);
+  assert.deepEqual(say(err), [{ kind: 'error', text: 'quota exceeded' }]);
 });
 
 test('agent env: AGENT_X becomes X and overrides, baton-only values stay out of reach of the rename', () => {
@@ -618,6 +683,30 @@ test('inbox hooks deliver each comment once to the main worker in the format its
       const empty = fire();
       assert.equal(empty.status, 0); assert.equal(empty.stdout + empty.stderr, '');
     }
+  }
+});
+
+test('agy inbox hooks deliver comments via PreInvocation and Stop for the root conversation only', async (t) => {
+  const { mkdtempSync, writeFileSync, rmSync } = await import('node:fs'), { tmpdir } = await import('node:os'), { spawnSync } = await import('node:child_process');
+  const dir = mkdtempSync(`${tmpdir()}/baton-agy-inbox-`), path = `${dir}/worker's inbox.cjs`, inbox = `${dir}/OS-1`;
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  writeFileSync(path, inboxHook(process.execPath), { mode: 0o755 });
+  const agyHooks = JSON.parse(inboxSettings(path).agy)['baton-inbox'], message = 'New comment on OS-1\nuser: use "Y"\n';
+  for (const event of ['PreInvocation', 'Stop']) {
+    const command = agyHooks[event][0].command;
+    const fire = (extra) => spawnSync('sh', ['-c', command], {
+      input: JSON.stringify({ hookEventName: event, rootConversationId: 'root-1', conversationId: 'root-1', ...extra }),
+      env: { BATON_INBOX: inbox }, encoding: 'utf8',
+    });
+    writeFileSync(inbox, message);
+    const sub = fire({ conversationId: 'sub-1' });
+    assert.equal(sub.status, 0); assert.deepEqual(JSON.parse(sub.stdout), {});
+    const main = fire();
+    assert.equal(main.status, 0);
+    assert.deepEqual(JSON.parse(main.stdout), event === 'Stop' ? { decision: 'continue', reason: message }
+      : { injectSteps: [{ systemMessage: { systemMessage: message } }] });
+    const empty = fire();
+    assert.equal(empty.status, 0); assert.deepEqual(JSON.parse(empty.stdout), {});
   }
 });
 

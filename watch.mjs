@@ -12,14 +12,35 @@ const c = (n, s) => (process.stdout.isTTY ? `\x1b[${n}m${s}\x1b[0m` : s);
 const one = (s, n = 160) => String(s ?? '').replace(/\s+/g, ' ').trim().slice(0, n);
 const text = (x) => (Array.isArray(x) ? x.map((b) => b.text ?? '').join(' ') : x);
 
-// Translate Codex items into the content blocks both log views already render.
+// Translate Codex and agy events into the content blocks both log views already render.
 function blocks(ev) {
   if (Array.isArray(ev?.message?.content)) return ev.message.content;
-  const i = ev?.item, started = ev?.type === 'item.started', done = ev?.type === 'item.completed';
   const result = (content, is_error) => [{ type: 'tool_result', content, is_error }];
+  const tool = (name, input) => [{ type: 'tool_use', name, input }];
+  if (ev?.event === 'step_update') {
+    const s = ev.step_update;
+    if (s?.step_type !== 'tool' && !s?.tool_info && !s?.subagent_info) return [];
+    const name = s.tool_name ?? s.tool_info?.name ?? 'tool';
+    if (s.state === 'ACTIVE') {
+      return s.subagent_info?.subagents?.length
+        ? tool(name, { description: s.subagent_info.subagents.map((a) => [a.type_name, a.role].filter(Boolean).join(': ')).join(', ') })
+        : tool(name, s.tool_info?.parameters ?? {});
+    }
+    if (s.state === 'DONE' || s.state === 'ERROR') {
+      const out = s.tool_info?.error?.message ?? s.tool_info?.output ?? (s.subagent_info?.subagents ? `${name}: ${s.state.toLowerCase()}` : '');
+      const failed = s.state === 'ERROR' || !!s.tool_info?.error || (name === 'run_command' && /^Command exited with code [1-9]\d*\./.test(s.tool_info?.output ?? ''));
+      return result(out, failed);
+    }
+    return [];
+  }
+  if (ev?.event === 'result') {
+    const r = ev.result ?? {};
+    if ((r.status && r.status !== 'SUCCESS') || r.error) return result(r.error || r.status, true);
+    return r.response?.trim() ? [{ type: 'text', text: r.response }] : [];
+  }
+  const i = ev?.item, started = ev?.type === 'item.started', done = ev?.type === 'item.completed';
   if (ev?.type === 'turn.failed' || ev?.type === 'error') return result(ev.error?.message ?? ev.message, true);
   if (!i || !(started || done)) return [];
-  const tool = (name, input) => [{ type: 'tool_use', name, input }];
   switch (i.type) {
     case 'agent_message': return done ? [{ type: 'text', text: i.text }] : [];
     case 'reasoning': return done ? [{ type: 'thinking', thinking: i.text }] : [];
@@ -46,7 +67,7 @@ export function say(raw) {
   let ev; try { ev = JSON.parse(raw); } catch { return one(raw) ? [{ kind: 'text', text: one(raw, 300) }] : []; }
   return blocks(ev).flatMap((b) => {
     const i = b.input ?? {};
-    if (b.type === 'tool_use') return [{ kind: 'tool', tool: b.name ?? 'tool', text: one(i.description ?? i.command ?? i.file_path ?? i.pattern ?? i.prompt ?? JSON.stringify(i)) }];
+    if (b.type === 'tool_use') return [{ kind: 'tool', tool: b.name ?? 'tool', text: one(i.description ?? i.toolSummary ?? i.command ?? i.CommandLine ?? i.file_path ?? i.Path ?? i.TargetFile ?? i.pattern ?? i.Pattern ?? i.query ?? i.Query ?? i.prompt ?? i.Prompt ?? (i.ServerName && i.ToolName ? `${i.ServerName}/${i.ToolName}` : null) ?? JSON.stringify(i)) }];
     if (b.type === 'tool_result') return b.is_error ? [{ kind: 'error', text: one(text(b.content), 140) }] : [];
     return b.type === 'text' && one(b.text) ? [{ kind: 'text', text: one(b.text, 300) }] : [];
   });
@@ -60,22 +81,28 @@ export const lines = (key, raw, t) => say(raw).map((e) => `${c(2, t)} ${c(36, ke
 // agent said in full, every tool call with its main argument (the skill a Skill call loads, the command, the file),
 // the head of every tool result, its thinking, the session's start and its outcome. c(code, text) colours.
 const head = (s, n) => { const l = String(s ?? '').trimEnd().split('\n'); return [...l.slice(0, n).map((x) => x.slice(0, 240)), ...(l.length > n ? [`… +${l.length - n} lines`] : [])]; };
-const arg = (name, i) => (name === 'Skill' ? i.skill : i.command ?? i.file_path ?? i.pattern ?? i.description ?? i.prompt ?? i.query ?? i.url ?? JSON.stringify(i));
+const arg = (name, i) => (name === 'Skill' ? i.skill : i.command ?? i.CommandLine ?? i.file_path ?? i.Path ?? i.TargetFile ?? i.pattern ?? i.Pattern ?? i.description ?? i.toolSummary ?? i.prompt ?? i.Prompt ?? i.query ?? i.Query ?? i.url ?? (i.ServerName && i.ToolName ? `${i.ServerName}/${i.ToolName}` : null) ?? JSON.stringify(i));
 export function detail(raw, c = (n, s) => s) {
   let ev; try { ev = JSON.parse(raw); } catch { return raw.trim() ? [raw] : []; }
+  if (ev?.event === 'init') return ['', c(2, `◆ session ${ev.conversation_id}${ev.init?.model ? ` · ${ev.init.model}` : ''}`)];
   if (ev?.type === 'thread.started') return ['', c(2, `◆ session ${ev.thread_id}`)];
   if (ev?.type === 'turn.completed') return ['', c(32, '◆ turn completed')];
   if (ev?.type === 'system') return ev.subtype === 'init' ? ['', c(2, `◆ session ${ev.session_id} · ${ev.model}`)] : [];
   if (ev?.type === 'result') return ['', c(ev.is_error ? 31 : 32, `◆ ${ev.subtype}: ${ev.num_turns} turns, ${Math.round(ev.duration_ms / 60000)} min, $${ev.total_cost_usd?.toFixed(2)}`)];
   const sub = ev?.parent_tool_use_id ? '  ' : ''; // a subagent's lines are indented
-  return blocks(ev).flatMap((b) => {
-    if (b.type === 'text' && ev.type !== 'assistant' && ev.type !== 'item.completed') return head(b.text.trim(), 2).map((l) => c(2, `${sub}  ${l}`)); // text given to the agent (a loaded skill): its head
+  const out = blocks(ev).flatMap((b) => {
+    if (b.type === 'text' && ev.type !== 'assistant' && ev.type !== 'item.completed' && ev.event !== 'result') return head(b.text.trim(), 2).map((l) => c(2, `${sub}  ${l}`)); // text given to the agent (a loaded skill): its head
     if (b.type === 'text' && b.text?.trim()) return ['', ...b.text.trim().split('\n').map((l, n) => `${sub}${n ? '  ' : `${c(1, '●')} `}${l}`)];
     if (b.type === 'thinking' && b.thinking?.trim()) return [c(2, `${sub}∴ ${one(b.thinking, 300)}`)];
     if (b.type === 'tool_use') return ['', ...head(arg(b.name, b.input ?? {}), 6).map((l, n, all) => `${sub}${n ? '    ' : `${c(33, '●')} ${c(1, b.name)}(`}${l}${n === all.length - 1 ? ')' : ''}`)];
     if (b.type === 'tool_result') return head(text(b.content) || '(no output)', 4).map((l, n) => c(b.is_error ? 31 : 2, `${sub}  ${n ? ' ' : '⎿'} ${l}`));
     return [];
   });
+  if (ev?.event === 'result') {
+    const r = ev.result ?? {};
+    out.push('', c(r.status === 'SUCCESS' ? 32 : 31, `◆ ${(r.status ?? 'result').toLowerCase()}: ${r.num_turns ?? 0} turns, ${Math.round((r.duration_seconds ?? 0) / 60)} min`));
+  }
+  return out;
 }
 
 async function main() {
