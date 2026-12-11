@@ -16,7 +16,7 @@
 // cfg.herdr: every issue that runs also gets a Herdr tab showing its live log (`node watch.mjs <KEY>`).
 // cfg.projects.*.land: the merge queue; agents hand over finished branches, baton merges the ready ones in a batch, gates the
 // batch once and pushes it, or bisects it and sends the branch that turns it red back to its agent.
-// cfg.projects.*.milestone: once a project's queue is empty, the gate of its merged tree runs; a red stage is bisected and filed as todo.
+// cfg.projects.*.milestone: once the todo and active queues are empty, the gate of a project's merged tree can run.
 import { execFileSync, spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { appendFileSync, chmodSync, closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, readlinkSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
@@ -431,10 +431,11 @@ export function setup(p, key, wt, src) {
   } catch (e) { return (e.stdout?.trim() || e.message).slice(-1500); }
 }
 
-// p.milestone: the gate of the merged tree, run by baton once the project's queue is empty. Due when nothing runs and
-// nothing of the project waits, the base has moved past the last green commit, this commit was not tried yet and every
-// issue the last red milestone filed is closed (a fix has landed, so the next try is not the same red again), and the
-// land queue has merged work since the last try: a direct push (docs, a mechanical edit) alone does not start one.
+export const milestoneQueueEmpty = (issues, projects) => !issues.some((i) =>
+  Object.hasOwn(projects, i.project_id) && (i.status === 'todo' || i.status === 'in_progress'));
+// The idle gate includes the todo and active queues and the project's land queue. The base must have moved past the
+// last green commit, this commit must be untried, every issue filed by the last red milestone must be closed, and the
+// land queue must have merged work since the last try: a direct push alone does not start one.
 export const milestoneDue = (idle, head, green, tried, open, landed = true) => idle && !!head && head !== green && head !== tried && !open && landed;
 // The land queue's merge subject `Merge <branch> (<KEY>)` among the merge subjects since the last milestone; null = the
 // range is unreadable (no commit to start from, history rewritten): count it as work.
@@ -877,7 +878,8 @@ function tick() {
     const ahead = i.status === 'done' && r.landed ? Number(try_(() => run('git', ['-C', r.wt, 'rev-list', '--count', `${r.landed}..HEAD`]))) : 0;
     const late = lateWork(r.landed, ahead, p.base, i.properties?.branch?.trim());
     if (late) {
-      comment(key, late); try_(() => relabel(key, 'remove', CFG.landLabel)); t('issue', 'update', key, '--status=active'); delete r.landed; saveRuns(runs);
+      comment(key, late); try_(() => relabel(key, 'remove', CFG.landLabel)); t('issue', 'update', key, '--status=active'); i.status = 'in_progress';
+      delete r.landed; saveRuns(runs);
       log(null, 'land', key, 'reopened', 'commits after the hand-off');
     } else log(null, 'cleanup', key, ...forget(p, key, runs));
   }
@@ -949,10 +951,10 @@ function tick() {
   // never offered.
   const held = issues.filter(flying);
   const free = issues.filter((x) => x.status === 'todo' && !whyNot(x, [], statusOf));
-  // The land queue and the milestone do not hold the waves: they run detached. The milestone only while nothing runs and
-  // nothing of the project waits, to start or to land.
+  // The land queue and milestone run detached. Include issues reopened during cleanup, even if they were closed at listing time.
   const landing = lands(projects, issues, byKey, statusOf, runs);
-  milestones(projects, (p) => !issues.some((x) => x.status === 'in_progress') && !free.some((x) => projects[x.project_id] === p) &&
+  const queueEmpty = milestoneQueueEmpty(Object.values(byKey), projects);
+  milestones(projects, (p) => queueEmpty &&
     !landing.has(p.key) && !landable(issues.filter((x) => projects[x.project_id] === p), Infinity, statusOf).length, statusOf);
   const room = slots(issues);
   if (room <= 0 || limited) return;

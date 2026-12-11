@@ -2,7 +2,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { list, overlaps, meta, whyNot, clashes, landDefer, notifyStep, repoMap, freshStep, runStep, limitedUntil, agentEnv, agentPath, tail, holder, snapshot, refuse, stillRefused, again, fixes, offer, slots, offered, said, team, picks, reason, oneShot, profile, sameAgent, runCommand, codexThread, codexOneShot, agySession, agyOneShot, byBoard, footprintPolicy, approvedFootprint, firstPrompt, setup, reap, milestoneDue, landedWork, redStages, culprit, excerpt, fixIssue, landable, lateWork, landDue, probe, landStages, landCmd, bounced, news, inboxSettings, inboxHook, runMark, marked, lificWrapper, unseen, ownBranch, addTree } from './baton.mjs';
+import { list, overlaps, meta, whyNot, clashes, landDefer, notifyStep, repoMap, freshStep, runStep, limitedUntil, agentEnv, agentPath, tail, holder, snapshot, refuse, stillRefused, again, fixes, offer, slots, offered, said, team, picks, reason, oneShot, profile, sameAgent, runCommand, codexThread, codexOneShot, agySession, agyOneShot, byBoard, footprintPolicy, approvedFootprint, firstPrompt, setup, reap, milestoneQueueEmpty, milestoneDue, landedWork, redStages, culprit, excerpt, fixIssue, landable, lateWork, landDue, probe, landStages, landCmd, bounced, news, inboxSettings, inboxHook, runMark, marked, lificWrapper, unseen, ownBranch, addTree } from './baton.mjs';
 
 const issue = (key, props = {}, labels = [], project_id = 'app') => meta({ identifier: key, project_id, labels, status: 'todo',
   properties: { ...(props.fp == null ? {} : { footprint: props.fp }), ...(props.agent ? { agent: props.agent } : {}) }, blocked_by: props.bb });
@@ -747,6 +747,19 @@ test('cleanup kills what still runs in the worktree (cwd inside, or a path into 
     assert.ok(!gone(stray)); // outside the worktree: untouched
     assert.equal(reap(wt, 300), 0);
   } finally { try { process.kill(stray, 'SIGKILL'); } catch {} rmSync(tmp, { recursive: true, force: true }); }
+});
+
+test('milestone waits for every todo and active issue across the managed projects', () => {
+  const projects = { app: {}, lib: {} };
+  const idle = ['backlog', 'in_review', 'done', 'cancelled'].map((status) => meta({ status, project_id: 'app' }));
+  idle.push(issue('EXT-1', {}, [], 'external'), meta({ status: 'active', project_id: 'external' }));
+  assert.equal(milestoneQueueEmpty(idle, projects), true);
+  const pending = [issue('APP-1'), issue('LIB-1', { bb: ['APP-2'] }, [], 'lib'), issue('LIB-2', {}, ['needs-human'], 'lib'),
+    meta({ status: 'todo', assignees: [{ username: 'kit' }], project_id: 'lib' }), meta({ status: 'active', project_id: 'lib' })];
+  for (const i of pending) {
+    assert.equal(milestoneQueueEmpty([...idle, i], projects), false);
+    assert.equal(milestoneQueueEmpty([...idle, { ...i, status: 'done' }], projects), true);
+  }
 });
 
 test('milestone due: queue empty, base moved past the green commit, not tried yet, the last red fixed', () => {

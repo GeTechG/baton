@@ -204,11 +204,12 @@ the queue holds no agent and no slot, but keeps its footprint reserved until it 
 batch runs or an issue waits to land. Logs and state: `state/lands/`, `state/lands.json`; `bridge.log` has a
 `land <KEY> hold|gate|green|red|landed|back|next batch|push failed|reopened` line for each step.
 
-`milestone` is the gate of the merged tree, for a repo whose per-issue gate leaves some stages to it. baton runs it
-once the project's queue is empty (no agent run is active and no issue of the project waits to start) and `origin/<base>`
-has moved past the last green commit: `tag` if set (a tag the command itself moves on green), else the last commit baton
-saw green — and only when the land queue merged something since the last milestone (a `Merge <branch> (<KEY>)` commit
-after the last tried commit, else the green one): a direct push of docs or a mechanical edit alone runs none.
+`milestone` is the gate of the merged tree, for a repo whose per-issue gate leaves some stages to it. It waits until
+the `todo` and `active` queues are empty across all projects managed by baton. Any issue in either status holds the check,
+including issues with open blockers, a human assignee, or `needs-human`. The check runs when `origin/<base>` has moved
+past the last green commit (`tag` if set, which the command itself moves on green, else the last commit baton saw green)
+and the land queue has merged something since the last milestone (a `Merge <branch> (<KEY>)` commit after the last tried
+commit, else the green one).
 ```json
 "milestone": { "cmd": "make milestone", "tag": "milestone-green", "failed": "^FAIL: (.+)$",
                "bisect": "git bisect start \"$BATON_BAD\" \"$BATON_GOOD\" && git bisect run make stage STAGE=\"$BATON_STAGE\"",
