@@ -35,11 +35,10 @@ fighting the scheduler.
 - Keep the footprint accurate for the agreed task. Paths at or under the project's `sharedPaths` need no entry.
   With `overlap: true`, add other necessary paths before editing: read the current footprint, keep its other required
   entries and use `--set footprint=…`. Without overlap, request any missing non-shared paths before editing them.
-  Post a comment explaining why, with a separate line `<!-- baton footprint: path/a, path/b/ -->` containing the
-  actual comma-separated paths. Use `lific comment add --json` to get its ID, then
-  `lific issue update <KEY> --set footprint-request=<COMMENT-ID> --add-label needs-human` and stop.
-  An authorized maintainer's latest reply of `делать`, `Ок, делай`, or `go ahead` also covers later requests in the
-  same issue. Baton applies the expansion and schedules the issue when the paths are available.
+  Post a comment explaining why, with a separate line `<!-- baton footprint request: path/a, path/b/ -->` containing the
+  actual comma-separated repo-relative paths. Use `lific comment add --json` to get its ID, then
+  `lific issue update <KEY> --set footprint-request=<COMMENT-ID>` and stop. Baton applies the expansion automatically and
+  schedules the issue when the paths are available. Use the request property by itself for this workflow.
   Keep the requested paths within the agreed task.
 - Don't touch an issue worktree (`<checkout>.wt/<KEY>`) that is not yours.
 - An issue is done as planned. What comes up on the way: same area, small and needing no decision — done in the same
@@ -92,6 +91,7 @@ comment explains each decision.
 | Name | Kind | Meaning |
 |---|---|---|
 | `footprint` | property | Comma-separated paths the task will touch. Estimated by an LLM if missing; set it yourself when you know better. |
+| `footprint-request` | property | Comment ID for an automatic footprint expansion. Baton clears it after processing. |
 | `agent` | property | The agent that holds the issue. Set by baton; an agent names another one here to hand the issue on. |
 | `advisor-request` | property | The worker's brief for one consultation, as a Lific comment ID. Baton clears it when the consultation ends. |
 | blocked by | link | `lific issue link <BLOCKER> <BLOCKED>`: the blocked issue waits until the blocker is done. |

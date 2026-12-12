@@ -2,7 +2,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { list, overlaps, meta, whyNot, clashes, landDefer, notifyStep, repoMap, freshStep, runStep, limitedUntil, agentEnv, agentPath, tail, holder, snapshot, refuse, stillRefused, again, fixes, offer, slots, offered, said, team, picks, reason, oneShot, profile, sameAgent, runCommand, codexThread, codexOneShot, agySession, agyOneShot, byBoard, footprintPolicy, approvedFootprint, firstPrompt, setup, reap, milestoneQueueEmpty, milestoneDue, landedWork, redStages, culprit, excerpt, fixIssue, landable, lateWork, landDue, probe, landStages, landCmd, bounced, news, inboxSettings, inboxHook, runMark, marked, lificWrapper, unseen, ownBranch, addTree } from './baton.mjs';
+import { list, overlaps, meta, whyNot, clashes, landDefer, notifyStep, repoMap, freshStep, runStep, limitedUntil, agentEnv, agentPath, tail, holder, snapshot, refuse, stillRefused, again, fixes, offer, slots, offered, said, team, picks, reason, oneShot, profile, sameAgent, runCommand, codexThread, codexOneShot, agySession, agyOneShot, byBoard, footprintPolicy, requestedFootprint, firstPrompt, setup, reap, milestoneQueueEmpty, milestoneDue, landedWork, redStages, culprit, excerpt, fixIssue, landable, lateWork, landDue, probe, landStages, landCmd, bounced, news, inboxSettings, inboxHook, runMark, marked, lificWrapper, unseen, ownBranch, addTree } from './baton.mjs';
 import { advisorRequest, agentProfiles, consulting, consultation, issueAgent, runPrompt, runSession } from './baton.mjs';
 import { codexUsage, jsonLines, usageSummary, weeklyQuota } from './usage.mjs';
 
@@ -409,39 +409,44 @@ test('worker footprint policy follows the project, with shared paths independent
     assert.equal(policy.includes('spec/, notes.md'), !!sharedPaths.length);
     assert.equal(policy.includes('Add any other missing paths'), overlap === true);
     assert.equal(policy.includes('footprint-request'), overlap !== true);
+    assert.ok(!policy.includes('--add-label'));
+    assert.equal(policy.includes('expands the footprint automatically'), overlap !== true);
   }
 });
 
-test('a project lead or instance-wide approver can approve a pending footprint request in advance', () => {
+test('a worker footprint request expands the current footprint automatically, including pending requests in the old format', () => {
   const issue = { footprint: ['src/Parser.js', 'tests/'], labels: ['needs-human'], properties: { 'footprint-request': '20' } };
-  const request = { id: 20, author: 'agent', user_id: 3, content: 'The parser spec is required.\n<!-- baton footprint: tests/, spec/parser/ -->' };
-  const lead = { id: 21, author: 'maintainer', user_id: 1, content: 'Ок, делай!' };
-  const approved = ['src/Parser.js', 'tests/', 'spec/parser/'];
-  assert.deepEqual(approvedFootprint(issue, [lead, request], [1]), approved);
-  assert.deepEqual(approvedFootprint(issue, [{ ...lead, content: 'делать' }, request], [1]), approved);
-  assert.deepEqual(approvedFootprint(issue, [request, { ...lead, id: 19 }], [1]), approved);
-  assert.equal(approvedFootprint(issue, [{ ...lead, author: 'agent' }, request], [1]), null);
-  assert.equal(approvedFootprint(issue, [{ ...lead, user_id: 2 }, request], [1]), null);
-  assert.deepEqual(approvedFootprint(issue, [lead, request], [3, 1]), approved);
-  assert.equal(approvedFootprint(issue, [{ ...lead, user_id: null }, request], [null]), null);
-  assert.equal(approvedFootprint(issue, [{ ...lead, id: 22, content: 'Не делать' }, lead, request], [1]), null);
-  assert.equal(approvedFootprint(issue, [lead, { ...request, author: 'maintainer' }], [1]), null);
-  assert.equal(approvedFootprint(issue, [lead, { ...request, content: '' }], [1]), null);
-  assert.equal(approvedFootprint({ ...issue, properties: {} }, [lead, request], [1]), null);
+  const request = { id: 20, author: 'agent', content: 'The parser spec is required.\n<!-- baton footprint request: tests/, `spec/parser/` -->' };
+  const footprint = ['src/Parser.js', 'tests/', 'spec/parser/'];
+  assert.deepEqual(requestedFootprint(issue, [request]), { footprint, clearHumanHold: false });
+  const legacy = { ...request, content: request.content.replace('footprint request:', 'footprint:') };
+  assert.deepEqual(requestedFootprint(issue, [legacy]), { footprint, clearHumanHold: true });
+  assert.equal(requestedFootprint(issue, [{ ...request, author: 'maintainer' }]), null);
+  assert.equal(requestedFootprint(issue, [{ ...request, id: 21 }]), null);
+  assert.equal(requestedFootprint(issue, [{ ...request, content: '' }]), null);
+  assert.equal(requestedFootprint({ ...issue, properties: {} }, [request]), null);
+  for (const bad of ['', 'spec/../src/a.js', './spec/parser', '/tmp/spec', 'spec//parser/', 'spec/*.js', 'spec/a test.js']) {
+    assert.equal(requestedFootprint(issue, [{ ...request, content: `<!-- baton footprint request: spec/new.js, ${bad} -->` }]), null, bad);
+  }
 });
 
-test('an approved request survives early removal of needs-human and waits for conflicting work', () => {
+test('an automatic footprint request parks the worker and uses the usual gates after expansion', () => {
   const waiting = meta({ status: 'todo', project_id: 1, labels: [], properties: {
     footprint: 'src/Parser.js, tests/', 'footprint-request': '20',
   } });
-  const request = { id: 20, author: 'agent', content: '<!-- baton footprint: tests/, spec/parser/ -->' };
-  const lead = { id: 19, author: 'maintainer', user_id: 1, content: 'делай' };
-  assert.equal(approvedFootprint(waiting, [request], [1]), null);
-  const footprint = approvedFootprint(waiting, [request, lead], [1]);
+  const active = { ...waiting, status: 'in_progress' };
+  const statusOf = () => '';
+  assert.equal(whyNot(waiting, [], statusOf), 'footprint requested');
+  assert.equal(runStep(true, whyNot(active, [], statusOf), 1), null);
+  assert.equal(runStep(false, whyNot(active, [], statusOf), 1), 'park');
+  const request = { id: 20, author: 'agent', content: '<!-- baton footprint request: tests/, spec/parser/ -->' };
+  const { footprint } = requestedFootprint(waiting, [request]);
   assert.deepEqual(footprint, ['src/Parser.js', 'tests/', 'spec/parser/']);
+  const expanded = { ...waiting, footprint, properties: { footprint: footprint.join(',') } };
   const held = { project_id: 1, identifier: 'APP-52', footprint: ['spec/'] };
-  assert.equal(whyNot({ ...waiting, footprint }, [held], () => ''), 'footprint overlaps APP-52');
-  assert.equal(whyNot({ ...waiting, footprint }, [], () => ''), null);
+  assert.equal(whyNot(expanded, [held], statusOf), 'footprint overlaps APP-52');
+  assert.equal(whyNot(expanded, [], statusOf), null);
+  assert.equal(whyNot({ ...expanded, labels: ['needs-human'] }, [], statusOf), 'needs-human');
 });
 
 test('first prompt: the agent instructions and the issue; project guidance only when the project has it', () => {

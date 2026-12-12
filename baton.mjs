@@ -256,6 +256,7 @@ export function whyNot(i, flight, statusOf, shared = [], overlap = false) {
   const open = i.blockedBy.filter((k) => statusOf(k) !== 'done');
   if (open.length) return `blocked by ${open}`;
   if (i.labels.includes(CFG.humanLabel)) return CFG.humanLabel;
+  if (i.properties?.['footprint-request'] != null) return 'footprint requested';
   // Lific's assignment: an issue nobody is assigned is the agents'; "any person" or named people keep it for humans.
   if (i.needs_human || i.assignees?.length) return `for ${i.assignees?.length ? i.assignees.map((a) => `@${a.username}`) : 'a person'}`;
   const clash = overlap ? [] : clashes(i, flight, shared);
@@ -264,7 +265,7 @@ export function whyNot(i, flight, statusOf, shared = [], overlap = false) {
 // The open issues as the last wave left them. A change of this (a slot came free, a new board order, an edited
 // issue) ends every refusal.
 export const snapshot = (issues) => JSON.stringify(issues.map((i) => [i.identifier, i.status, i.agent, i.labels, i.blockedBy,
-  i.duplicates, i.duplicated_by, i.sort_order, i.footprint, i.title, i.description, advisorRequest(i)]));
+  i.duplicates, i.duplicated_by, i.sort_order, i.footprint, i.title, i.description, advisorRequest(i), i.properties?.['footprint-request']]));
 // Refused = offered to a wave and not started, kept as key -> people's comments then. A refused issue is not offered
 // again, so the next wave is asked about the ones behind it (one refused issue overlapping the rest held the whole
 // queue). The refusal lasts while the issues stand as they were (same) and nobody comments on it (saidOf(key)).
@@ -457,25 +458,29 @@ export function repoMap(paths, budget = 40000) {
   }
   return [...new Set(paths.map((f) => f.split('/')[0]))].join('\n');
 }
-export function approvedFootprint(issue, comments, approvers, bot = CFG.agent.user) {
+export function requestedFootprint(issue, comments, bot = CFG.agent.user) {
   const requestId = Number(issue.properties?.['footprint-request']);
+  if (!Number.isSafeInteger(requestId) || requestId <= 0) return null;
   const request = comments.find((c) => c.id === requestId && c.author === bot);
-  const paths = list(request?.content.match(/^<!-- baton footprint: (.+?) -->$/m)?.[1]);
-  if (!paths.length) return null;
-  const reply = comments.filter((c) => Number.isInteger(c.user_id) && approvers.includes(c.user_id) && c.author !== bot).sort((a, b) => b.id - a.id)[0];
-  const approval = /^(?:(?:ок|ok)[,\s]+)?(?:делать|делай|делаем|разрешаю|do it|go ahead)[.!]*$/iu;
-  return approval.test(reply?.content.trim() ?? '') ? [...new Set([...(issue.footprint ?? []), ...paths])] : null;
+  const marker = request?.content?.match(/^<!-- baton footprint( request)?: (.+?) -->$/m);
+  if (!marker) return null;
+  const [, automatic, value] = marker;
+  const paths = value.split(',').map((path) => path.trim().replace(/^`([^`]+)`$/, '$1'));
+  // The overlap gate compares repo-relative paths as strings, so aliases would bypass it.
+  if (paths.some((path) => /[\s\\`'"*?\x00-\x1f]/.test(path) || /^([a-z]:|\/)/i.test(path) ||
+    path.replace(/\/$/, '').split('/').some((part) => !part || part === '.' || part === '..'))) return null;
+  return { footprint: [...new Set([...(issue.footprint ?? []), ...paths])], clearHumanHold: !automatic };
 }
 
 export const footprintPolicy = p => [
   'Current project footprint policy (also applies on resume):',
   ...(p.sharedPaths?.length ? [`For this issue's work, paths equal to or under these shared paths need no footprint entry or approval: ${p.sharedPaths.join(', ')}.`] : []),
   p.overlap === true ? 'Add any other missing paths required by the agreed task to its current footprint before editing. Keep the other required entries; do not park for a path alone.'
-    : 'For missing non-shared paths required by the agreed task, file a footprint request even if the lead has already approved the work. ' +
-      'Use lific comment add <KEY> --json --content=... to explain the missing paths and include a line `<!-- baton footprint: path/a, path/b/ -->` with the actual comma-separated paths. ' +
-      'Tell the maintainer they can reply «делать» or “go ahead”. Take the id from that comment’s JSON and run ' +
-      `\`lific issue update <KEY> --set footprint-request=<COMMENT-ID> --add-label ${CFG.humanLabel}\`, then stop before editing those paths. ` +
-      'Baton applies the approval and schedules the issue again when the expanded footprint is available. Follow this request protocol on resume even if older instructions required the maintainer to edit the field by hand.',
+    : 'For missing non-shared paths required by the agreed task, request them before editing. ' +
+      'Use lific comment add <KEY> --json --content=... to explain why and include a line `<!-- baton footprint request: path/a, path/b/ -->` with the actual comma-separated paths. ' +
+      'Use the comment id in `lific issue update <KEY> --set footprint-request=<COMMENT-ID>`, then stop before editing those paths. ' +
+      'Baton expands the footprint automatically and resumes the issue when the paths are available. The request is enough to end the run. ' +
+      'Use this protocol on resume in place of any earlier footprint approval instructions.',
   'This policy does not authorize expanding the task itself.',
 ].join(' ');
 const reportPolicy = 'Before filing a defect, use `lific search --project <PREFIX> <failing check or symptom>` and inspect likely open matches. ' +
@@ -972,7 +977,7 @@ function tick() {
   const listed = tj('project', 'list'), hidden = unseen(CFG.projects, listed.map((p) => p.name));
   if (hidden.length) log('unseen', 'unseen', hidden.join(', '), "not visible to baton's Lific user: add it as a member"); else seen.delete('unseen');
   const projects = Object.fromEntries(listed.filter((p) => CFG.projects[p.name])
-    .map((p) => [p.id, Object.assign(CFG.projects[p.name], { key: p.identifier, leadUserId: p.lead_user_id })]));
+    .map((p) => [p.id, Object.assign(CFG.projects[p.name], { key: p.identifier })]));
   // Every open status but backlog (= not ready yet: the human moves it to todo).
   const issues = Object.values(projects).flatMap((p) => ['todo', 'active', 'in_review'].flatMap((s) => tj('issue', 'list', '-p', p.key, '--status', s, '--limit', '100')))
     .map((i) => meta(tj('issue', 'get', i.identifier), notified)).sort(byBoard);
@@ -994,19 +999,17 @@ function tick() {
     } else log(null, 'cleanup', key, ...forget(p, key, runs));
   }
 
-  // Resolve footprint requests only after the worker parked. The normal todo gate reserves the expanded footprint.
-  for (const i of issues.filter((x) => x.status === 'todo' && x.properties?.['footprint-request'] && !alive(runs[x.identifier]))) {
-    const p = projects[i.project_id];
-    const approvers = [p.leadUserId, ...(CFG.footprintApprovers ?? [])];
-    const approved = approvedFootprint(i, tj('comment', 'list', i.identifier, '--limit', '500'), approvers);
-    if (!approved) {
-      if (!i.labels.includes(CFG.humanLabel)) i.properties = tj('issue', 'update', i.identifier, '--unset=footprint-request').properties;
-      continue;
-    }
-    const updated = tj('issue', 'update', i.identifier, `--set=footprint=${approved.join(',')}`,
-      '--unset=footprint-request', `--remove-label=${CFG.humanLabel}`);
-    Object.assign(i, { footprint: approved, properties: updated.properties, labels: updated.labels ?? [] });
-    log(null, 'footprint approved', i.identifier, approved.join(','));
+  // Only parked requests are applied, so the normal todo gate reserves the expanded footprint.
+  for (const i of issues.filter((x) => x.status === 'todo' && x.properties?.['footprint-request'] != null && !alive(runs[x.identifier]))) {
+    const expansion = requestedFootprint(i, tj('comment', 'list', i.identifier, '--limit', '500'));
+    const flags = ['--unset=footprint-request'];
+    if (expansion) {
+      flags.push(`--set=footprint=${expansion.footprint.join(',')}`);
+      if (expansion.clearHumanHold) flags.push(`--remove-label=${CFG.humanLabel}`);
+    } else comment(i.identifier, 'Bridge: the footprint request did not identify a worker comment with valid repo-relative paths. Submit a new request before editing them.');
+    const updated = tj('issue', 'update', i.identifier, ...flags);
+    Object.assign(i, { footprint: expansion?.footprint ?? i.footprint, properties: updated.properties, labels: updated.labels ?? [] });
+    if (expansion) log(null, 'footprint expanded', i.identifier, expansion.footprint.join(','));
   }
 
   // Tell the human once per needs-human episode (state/notified.json, so restarts don't re-ping).
