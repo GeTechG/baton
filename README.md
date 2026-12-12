@@ -39,12 +39,13 @@ project turns on the land queue (`land`, below): then baton merges, gates and pu
   and runs the issue when its normal blockers and overlap checks permit it. Baton checks for approval even if someone
   has already removed the `needs-human` label.
 - **Agents:** one JSON file each (`name`, `model`, `description`, `instructions`) in `agents/` — `worker`, a
-  project-independent worker that takes the process from the repo's `AGENTS.md`, and `orchestrator` — plus your own in
+  project-independent worker that takes the process from the repo's `AGENTS.md`, `advisor` for focused consultations,
+  and `orchestrator` — plus your own in
   `local/agents/` (gitignored; `agents` in `config.json` names another directory; a file with the same `name` replaces
   the base one). The orchestrator (`orchestrator` in `config.json` names another) never gets an issue: baton reads
   its provider, model and instructions, which give extra guidance for the choice. Files are read every tick: no restart to edit one.
-- **Runs:** one git worktree per issue, kept until the issue closes, and one agent session per agent on it, so a
-  later run resumes the conversation and reuses the build output. The worktree hangs off the project's local checkout
+- **Runs:** one git worktree per issue, kept until the issue closes. A later run of the same agent resumes the
+  conversation and reuses the build output. The worktree hangs off the project's local checkout
   (`path`) at `<path>.wt/<KEY>`, detached at `origin/<base>`; the agent makes its own branch. A checkout that is a git submodule works too: when the repo has `extensions.worktreeConfig` on, a
   new worktree would inherit the module's `core.worktree` (git would see every file as deleted), so baton gives it its own (`git config --worktree`), also for the land and milestone worktrees. The agent process starts
   in that worktree, so the selected CLI loads the repo's instructions and settings according to its usual trust policy. An `active` issue is the agent's to
@@ -70,6 +71,13 @@ project turns on the land queue (`land`, below): then baton merges, gates and pu
 - **Hand-offs:** the issue's `agent` property names the agent that holds it. baton sets it when it starts the issue;
   an agent passes the issue on with `lific issue update <KEY> --set agent=<name>` when the repo's rules say so, and the
   next run is that agent's (a new session in the same worktree).
+- **Consultations** let `worker` ask the stronger `advisor` profile one consequential technical question. The worker
+  posts a brief with the decision, constraints, options, evidence and relevant paths, then sets `advisor-request`
+  to the brief's Lific comment ID and ends its turn. Baton gives the advisor that brief in a separate session in the same
+  worktree. The advisor checks relevant code and posts a recommendation. Baton clears the request and resumes the
+  worker's saved session. The issue stays with `worker` and keeps its wave slot and footprint during the consultation.
+  Regular hard gates still apply. If the advisor runs out of attempts, Baton records the failure and returns to the
+  worker. The orchestrator can assign regular agents. The advisor runs only on a worker's consultation request.
 - **Herdr mode** (`"herdr": true` in `config.json`): every issue that runs gets a tab in a [Herdr](https://herdr.dev)
   workspace with the detailed live view of its agent (`node watch.mjs <KEY>`): what it says, every tool call and skill,
   the head of every result. The agent itself runs headless as always; to tell it something, comment on the issue.
@@ -244,8 +252,10 @@ The orchestrator's provider handles both wave selection and footprint estimation
 as a model name for the selected provider, or as an object keyed by provider. Check any local profiles with a fixed
 model name when switching providers. Set `codexEffort` or `agyEffort` in each agent's JSON profile to choose its reasoning effort
 (for `agy`, use `agyEffort` only with a base model slug — `agy` rejects `--effort` alongside an effort-suffixed slug such as `gemini-4-neon-high`).
-The bundled Codex worker uses `gpt-6.2-sol` with `high` effort for new and resumed runs; the orchestrator uses `gpt-6.2-sol` with `medium` effort.
-The bundled `agy` worker uses `gemini-4-neon-high`, and the orchestrator uses `gemini-4-carbon-medium` for both wave selection and footprint estimates.
+The bundled Claude worker uses `claude-sonnet-5-5`, and the advisor uses `claude-opus-5-5`.
+The bundled Codex worker and orchestrator use `gpt-6.2-sol` at `medium` effort. The advisor uses `gpt-6.3-astra`
+at `high` effort. The bundled `agy` worker and orchestrator use `gemini-4-neon-medium`, and the advisor uses
+`gemini-4-neon-high`. Override the advisor's model or provider with `local/agents/advisor.json`.
 
 Claude workers use `agent.cmd` and Claude's session and hook flags. Codex workers use `codex exec --approve-for-me --trust --json`
 in the issue worktree. On new and resumed runs, `--trust` saves project trust and enables its `.codex/config.toml`
@@ -254,7 +264,7 @@ Baton records the thread ID emitted by Codex and passes it to `exec resume` on t
 Antigravity CLI workers use `agy --dangerously-skip-permissions --output-format stream-json --disable-slash-commands`
 (override the command prefix with `agent.agyCmd`, default `["agy", "--dangerously-skip-permissions"]`); baton records
 the `conversation_id` emitted by `init` and passes it to `--conversation` on the next run.
-A transient startup failure keeps the saved thread or conversation ID for the next attempt. A missing session, hand-off, provider switch or fresh start opens a new session. Every CLI writes to `state/logs/<KEY>.log`;
+A transient startup failure keeps the saved thread or conversation ID for the next attempt. A missing session, hand-off, provider switch or fresh start opens a new session. A worker returning from a consultation resumes its saved session when available. Every CLI writes to `state/logs/<KEY>.log`;
 `node watch.mjs <KEY>` and the tracker show their messages, tool calls (including Codex subagent calls and `agy` steps), declined commands and failed patches.
 
 For live comments in Codex, after baton starts, run `state/bin/review-codex-hooks` as the worker's OS user with the same

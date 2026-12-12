@@ -3,6 +3,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { list, overlaps, meta, whyNot, clashes, landDefer, notifyStep, repoMap, freshStep, runStep, limitedUntil, agentEnv, agentPath, tail, holder, snapshot, refuse, stillRefused, again, fixes, offer, slots, offered, said, team, picks, reason, oneShot, profile, sameAgent, runCommand, codexThread, codexOneShot, agySession, agyOneShot, byBoard, footprintPolicy, approvedFootprint, firstPrompt, setup, reap, milestoneQueueEmpty, milestoneDue, landedWork, redStages, culprit, excerpt, fixIssue, landable, lateWork, landDue, probe, landStages, landCmd, bounced, news, inboxSettings, inboxHook, runMark, marked, lificWrapper, unseen, ownBranch, addTree } from './baton.mjs';
+import { advisorRequest, consulting, consultation, issueAgent, runPrompt, runSession } from './baton.mjs';
 
 const issue = (key, props = {}, labels = [], project_id = 'app') => meta({ identifier: key, project_id, labels, status: 'todo',
   properties: { ...(props.fp == null ? {} : { footprint: props.fp }), ...(props.agent ? { agent: props.agent } : {}) }, blocked_by: props.bb });
@@ -431,11 +432,63 @@ test('wave: an empty wave logs the orchestrator reply on one line, capped', () =
   assert.equal(reason('x'.repeat(500)).length, 300);
 });
 
-test('wave: the orchestrator is found by name (default "orchestrator") and is not offered issues', () => {
-  const w = { name: 'worker' }, o = { name: 'orchestrator' }, b = { name: 'boss' };
-  assert.deepEqual(team([w, o, b]), { o, agents: [w, b] });
-  assert.deepEqual(team([w, o, b], 'boss'), { o: b, agents: [w, o] });
-  assert.deepEqual(team([w], 'boss'), { o: undefined, agents: [w] });
+test('wave: the orchestrator and advisor are excluded from issue assignments', () => {
+  const w = { name: 'worker' }, o = { name: 'orchestrator' }, b = { name: 'boss' }, advisor = { name: 'advisor' };
+  assert.deepEqual(team([w, o, b, advisor]), { o, advisor, agents: [w, b] });
+  assert.deepEqual(team([w, o, b, advisor], 'boss'), { o: b, advisor, agents: [w, o] });
+  assert.deepEqual(team([w, advisor], 'advisor'), { o: undefined, advisor, agents: [w] });
+  assert.deepEqual(team([w], 'boss'), { o: undefined, advisor: undefined, agents: [w] });
+});
+
+test('advisor: only a pending worker consultation selects the advisor and parked consultations return to worker', () => {
+  const worker = { name: 'worker' }, advisor = { name: 'advisor' }, reviewer = { name: 'reviewer' };
+  const profiles = team([worker, advisor, reviewer]), pending = { properties: { 'advisor-request': '42' } };
+  const advisorRun = { agent: 'advisor' };
+  assert.equal(advisorRequest(pending), 42);
+  assert.equal(advisorRequest({ properties: { 'advisor-request': '3.5' } }), null);
+  assert.deepEqual(issueAgent(pending, { agent: 'worker' }, profiles), { name: 'advisor', agent: advisor });
+  assert.deepEqual(issueAgent({ ...pending, agent: 'reviewer' }, { agent: 'worker' }, profiles), { name: 'reviewer', agent: reviewer });
+  assert.deepEqual(issueAgent({ agent: 'advisor' }, undefined, profiles), { name: 'advisor', agent: undefined });
+  assert.deepEqual(issueAgent({}, advisorRun, profiles), { name: 'worker', agent: worker });
+  assert.equal(consulting(pending, { agent: 'worker' }), true);
+  assert.equal(consulting({}, advisorRun), true);
+  assert.equal(consulting({}, { agent: 'worker' }), false);
+});
+
+test('advisor: a separate session leaves the worker thread available across attempts and a restart', () => {
+  const worker = { name: 'worker', provider: 'codex' }, advisor = { name: 'advisor', provider: 'agy' };
+  const working = { agent: 'worker', provider: 'codex', session: 'worker-thread' };
+  const toAdvisor = runSession(working, advisor);
+  assert.deepEqual(toAdvisor, { session: null, workerSession: { provider: 'codex', session: 'worker-thread' } });
+  const advising = JSON.parse(JSON.stringify({ ...toAdvisor, agent: 'advisor', provider: 'agy', session: 'advisor-thread' }));
+  assert.deepEqual(runSession(advising, advisor), toAdvisor);
+  assert.deepEqual(runSession(advising, worker), { session: 'worker-thread' });
+  assert.deepEqual(runSession(advising, { ...worker, provider: 'claude' }), { session: null });
+  assert.deepEqual(runSession(working, { ...worker, name: 'reviewer' }), { session: null });
+});
+
+test('advisor: pass the exact request and accept a matching answer only from the current advisor run', () => {
+  const i = { identifier: 'OS-1', properties: { 'advisor-request': '42' } };
+  const r = { agent: 'advisor', advisorRequest: 42, total: 8 };
+  const request = { id: 42, author: 'bot', content: 'How should we migrate? See db/schema.sql.' };
+  const answer = { id: 45, author: 'bot', content: `Use a two-phase migration.\n<!-- baton advisor: 42 -->\n${runMark(i.identifier, r.total)}` };
+  const others = [
+    { ...answer, id: 44, author: 'human' },
+    { ...answer, id: 43, content: answer.content.replace('run 8', 'run 7') },
+    { ...answer, id: 46, content: answer.content.replace('advisor: 42', 'advisor: 41') },
+  ];
+  assert.deepEqual(consultation(i, r, [...others, request], 'bot'), { request, answer: undefined });
+  assert.deepEqual(consultation(i, r, [...others, answer, request], 'bot'), { request, answer });
+  assert.equal(consultation(i, r, [{ ...request, author: 'human' }], 'bot').request, undefined);
+  const project = { repo: 'project', base: 'main' };
+  const prompt = runPrompt({ name: 'advisor', instructions: 'Consult.' }, project, i, true, request);
+  assert.match(prompt, /Lific comment 42.*How should we migrate\?/s);
+  assert.match(prompt, /<!-- baton advisor: 42 -->/);
+  assert.doesNotMatch(prompt, /footprint policy/);
+  const resume = runPrompt({ name: 'worker' }, project, i, false, undefined, 42);
+  assert.match(resume, /Continue issue OS-1/);
+  assert.match(resume, /advisor-request=<COMMENT-ID>/);
+  assert.match(resume, /Read the advice marked `<!-- baton advisor: 42 -->`/);
 });
 
 test('wave: a change of the open issues is a change of the snapshot; footprint estimates and comments are not', () => {
@@ -445,6 +498,7 @@ test('wave: a change of the open issues is a change of the snapshot; footprint e
   assert.notEqual(snapshot([a]), snapshot([{ ...a, agent: 'reviewer' }]));
   assert.notEqual(snapshot([a]), snapshot([{ ...a, blockedBy: ['OS-2'] }]));
   assert.notEqual(snapshot([a]), snapshot([{ ...a, sort_order: 2 }])); // a new board order
+  assert.notEqual(snapshot([a]), snapshot([{ ...a, properties: { 'advisor-request': '42' } }]));
   assert.equal(snapshot([a]), snapshot([{ ...a, said: ['sergey: follow upstream'] }])); // a comment ends only its own issue's refusal
 });
 
@@ -721,6 +775,7 @@ test('base agents: valid JSON with a name, a description and instructions; one o
   for (const a of all) assert.ok(a.name && a.description && a.instructions, a.name);
   assert.deepEqual(team(all).agents.map((a) => a.name), ['worker']);
   assert.ok(team(all).o);
+  assert.equal(team(all).advisor.name, 'advisor');
 });
 
 test('cleanup kills what still runs in the worktree (cwd inside, or a path into it), in its own session; nothing else', async () => {

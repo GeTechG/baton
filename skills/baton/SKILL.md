@@ -60,6 +60,11 @@ fighting the scheduler.
   found after landing (the milestone) is a new issue.
 - An issue that asks for a review is done when the review comes back clean: its findings are fixed in the same issue
   and the review is run again, not filed as new issues. Write "read-only" in the issue if you want only the report.
+- A `worker` can request a focused `advisor` consultation for a consequential decision within the agreed task. Post
+  one question with the options, constraints, evidence and relevant files using `lific comment add <KEY> --json --content=...`.
+  Set `lific issue update <KEY> --set advisor-request=<COMMENT-ID>` using the new comment's ID, then end the turn.
+  The advisor uses the brief and relevant code in the same worktree, posts a recommendation with the marker from its
+  run prompt, and ends its turn. Baton clears the request and resumes the worker, which implements and delivers the issue.
 
 ## How an issue becomes ready
 
@@ -88,6 +93,7 @@ comment explains each decision.
 |---|---|---|
 | `footprint` | property | Comma-separated paths the task will touch. Estimated by an LLM if missing; set it yourself when you know better. |
 | `agent` | property | The agent that holds the issue. Set by baton; an agent names another one here to hand the issue on. |
+| `advisor-request` | property | The worker's brief for one consultation, as a Lific comment ID. Baton clears it when the consultation ends. |
 | blocked by | link | `lific issue link <BLOCKER> <BLOCKED>`: the blocked issue waits until the blocker is done. |
 | `needs-human` | label | Parked for a human; baton will not run it and pings the human once. |
 | `fresh` | label | Next run starts with a new session and a new worktree; baton removes the label. |

@@ -48,7 +48,7 @@ const tj = (...a) => JSON.parse(t(...a) || 'null');
 const LIFIC = () => [CFG.lific.bin, ['--json', '--backend', 'http', '--url', CFG.lific.url]];
 const comment = (key, text) => t('comment', 'add', key, `--content=${text}`);
 // A label edit is read-modify-write inside the CLI and loses to any concurrent write on the issue (a comment is enough): once more.
-const relabel = (key, flag, label) => { const go = () => t('issue', 'update', key, `--${flag}-label=${label}`); return try_(go) ?? go(); };
+const relabel = (key, flag, label, ...extra) => { const go = () => t('issue', 'update', key, `--${flag}-label=${label}`, ...extra); return try_(go) ?? go(); };
 const gh = (...a) => run('gh', a);
 const H = (...a) => JSON.parse(run('herdr', a) || '{}').result; // cfg.herdr; some commands (pane run) print nothing
 const try_ = (f) => { try { return f(); } catch { return null; } };
@@ -131,7 +131,12 @@ export const agentEnv = (env, extra = {}) => ({ ...Object.fromEntries(Object.ent
 export const agentPath = (bin, wt, path) => `${bin}:${wt}/node_modules/.bin:${path}`;
 // Who runs the issue next: the agent its `agent` property names, else the one that ran it last, else the base worker
 // (an issue a human set `active` by hand).
-export const holder = (i, r, dflt = 'worker') => i.agent ?? r?.agent ?? dflt;
+export const holder = (i, r, dflt = 'worker') => i.agent ?? (r?.agent === 'advisor' ? 'worker' : r?.agent ?? dflt);
+export const advisorRequest = (i) => {
+  const id = Number(i.properties?.['advisor-request']);
+  return Number.isSafeInteger(id) && id > 0 ? id : null;
+};
+export const consulting = (i, r) => holder(i, r) === 'worker' && (advisorRequest(i) !== null || r?.agent === 'advisor');
 // Bundled profiles carry provider-specific model defaults. A local profile may name its model directly.
 export function profile(a, fallback = 'claude') {
   const provider = a.provider ?? fallback;
@@ -140,6 +145,16 @@ export function profile(a, fallback = 'claude') {
 }
 // Existing runs from before provider selection belong to Claude Code.
 export const sameAgent = (r, a) => !!a && r?.agent === a.name && (r.provider ?? 'claude') === a.provider;
+const sameAssignment = (r, a, i) => sameAgent(r, a) && (a.name !== 'advisor' || r.advisorRequest === advisorRequest(i));
+export function runSession(r, a) {
+  if (a.name === 'advisor') {
+    const workerSession = r.agent === 'worker' && r.session ? { provider: r.provider ?? 'claude', session: r.session } : r.workerSession;
+    return { session: null, workerSession };
+  }
+  if (a.name === 'worker' && r.agent === 'advisor' && r.workerSession?.provider === a.provider)
+    return { session: r.workerSession.session };
+  return { session: sameAgent(r, a) ? r.session : null };
+}
 const codexReasoning = (effort) => effort ? ['-c', `model_reasoning_effort=${JSON.stringify(effort)}`] : [];
 const shellArg = (s) => "'" + s.replaceAll("'", "'\\''") + "'";
 const inboxEvents = ['PostToolUse', 'Stop'];
@@ -213,7 +228,7 @@ export function whyNot(i, flight, statusOf, shared = [], overlap = false) {
 // The open issues as the last wave left them. A change of this (a slot came free, a new board order, an edited
 // issue) ends every refusal.
 export const snapshot = (issues) => JSON.stringify(issues.map((i) => [i.identifier, i.status, i.agent, i.labels, i.blockedBy,
-  i.duplicates, i.duplicated_by, i.sort_order, i.footprint, i.title, i.description]));
+  i.duplicates, i.duplicated_by, i.sort_order, i.footprint, i.title, i.description, advisorRequest(i)]));
 // Refused = offered to a wave and not started, kept as key -> people's comments then. A refused issue is not offered
 // again, so the next wave is asked about the ones behind it (one refused issue overlapping the rest held the whole
 // queue). The refusal lasts while the issues stand as they were (same) and nobody comments on it (saidOf(key)).
@@ -259,7 +274,7 @@ export const slots = (issues, max = CFG.maxWave) => max - issues.filter((i) => i
 // One WAITING issue as the orchestrator sees it (r = its run, if it was started before). Its blockers come with their
 // status: a description that still says "waits for X" must not outweigh the tracker. i.shares: the issues in work or
 // waiting its footprint overlaps (a project with `overlap` only).
-export const offered = (i, repo, r, statusOf) => `## ${i.identifier} [${repo}] ${i.title}\nstatus: ${r ? `started earlier by ${r.agent}, parked` : 'todo (not started)'}; ` +
+export const offered = (i, repo, r, statusOf) => `## ${i.identifier} [${repo}] ${i.title}\nstatus: ${r ? `started earlier by ${r.agent === 'advisor' ? 'worker' : r.agent}, parked` : 'todo (not started)'}; ` +
   `labels: ${i.labels.join(', ') || '-'}; footprint: ${i.footprint.join(', ') || '-'}${i.shares?.length ? ` (overlaps ${i.shares.join(', ')})` : ''}; blockers: ${i.blockedBy.map((k) => `${k} (${statusOf(k)})`).join(', ') || 'none'}\n${i.description ?? ''}` +
   (i.duplicated_by?.length ? `\nDuplicate reports for this issue: ${i.duplicated_by.map((k) => `${k} (${statusOf(k)})`).join(', ')}` : '') +
   (i.said?.length ? `\nComments from people since (latest last; they may settle what the description leaves open):\n${i.said.map((c) => `- ${c}`).join('\n')}` : '');
@@ -268,10 +283,16 @@ export const offered = (i, repo, r, statusOf) => `## ${i.identifier} [${repo}] $
 export const said = (comments, bot = CFG.agent.user, n = 5) => comments.filter((c) => c.author !== bot)
   .sort((a, b) => a.created_at.localeCompare(b.created_at)).slice(-n).map((c) => `${c.author}: ${c.content.replace(/\s+/g, ' ').trim().slice(0, 600)}`);
 // The agents (agents/*.json, then cfg.agents: a later file with the same name wins) -> the orchestrator, named
-// cfg.orchestrator (default "orchestrator") and never given an issue, and the rest.
+// cfg.orchestrator (default "orchestrator"), the on-demand advisor, and the agents the wave can assign.
 export function team(all, who = 'orchestrator') {
-  const o = all.find((a) => a.name === who);
-  return { o, agents: all.filter((a) => a !== o) };
+  const advisor = all.find((a) => a.name === 'advisor');
+  const o = all.find((a) => a.name === who && a !== advisor);
+  return { o, advisor, agents: all.filter((a) => a !== o && a !== advisor) };
+}
+export function issueAgent(i, r, { agents, advisor }) {
+  const name = holder(i, r);
+  return name === 'worker' && advisorRequest(i) ? { name: 'advisor', agent: advisor }
+    : { name, agent: agents.find((a) => a.name === name) };
 }
 // Orchestrator reply, one `KEY agent-name` per line -> [{ key, agent }]; unknown keys/agents, repeats and prose are dropped.
 export function picks(out, keys, agents) {
@@ -288,6 +309,16 @@ export const reason = (out) => out.replace(/\s+/g, ' ').trim().slice(0, 300) || 
 // A run's own comments: the agents share one tracker user, so the author does not tell them apart. baton's `lific` wrapper
 // appends the run's mark ($BATON_RUN) to every comment it adds, an HTML comment rendered markdown does not show.
 export const runMark = (key, n) => `<!-- baton ${key} run ${n} -->`;
+const adviceMark = (id) => `<!-- baton advisor: ${id} -->`;
+export function consultation(i, r, comments, bot = CFG.agent.user) {
+  const id = advisorRequest(i), own = comments.filter((c) => c.author === bot);
+  const request = own.find((c) => c.id === id);
+  const answer = r?.agent === 'advisor' && r.advisorRequest === id && own.find((c) => {
+    const lines = c.content.split('\n');
+    return lines.includes(adviceMark(id)) && lines.includes(runMark(i.identifier, r.total));
+  });
+  return { request, answer: answer || undefined };
+}
 // `lific` arguments with `mark` appended to the content of a `comment add` (--content X, --content=X, -c X, -cX); any other command as it is.
 export function marked(args, mark) {
   const at = args.findIndex((a, k) => a === 'comment' && args[k + 1] === 'add'), add = (a) => `${a}\n\n${mark}`;
@@ -420,6 +451,18 @@ const reportPolicy = 'Before filing a defect, use `lific search --project <PREFI
 // project's repo needs (p.instructions).
 export const firstPrompt = (a, p, i) => `${a.instructions}\n\nYour issue: ${i.identifier}. Repo ${p.repo}, base branch \`${p.base}\`.` +
   (p.instructions ? `\n\nProject guidance:\n${p.instructions}` : '');
+const consultPolicy = 'If a consequential technical decision within the current issue warrants a second opinion, ask the advisor one focused question. ' +
+  'Use `lific comment add <KEY> --json --content=...` to record the question, constraints, options you considered, evidence you gathered, ' +
+  'and the relevant files or symbols. Set `lific issue update <KEY> --set advisor-request=<COMMENT-ID>` with the new comment ID and end your turn. ' +
+  'Baton returns you to this session after the consultation. Keep ownership of implementation and verification. Do not repeat a question already answered.';
+export function runPrompt(a, p, i, first, request, consulted) {
+  const prompt = first ? firstPrompt(a, p, i) : `Continue issue ${i.identifier}: read its new comments and its labels first.`;
+  if (a.name === 'advisor') return `${prompt}\n\nConsultation request (Lific comment ${request.id}):\n\n${request.content}\n\n` +
+    `Post your recommendation on this issue with a separate line \`${adviceMark(request.id)}\`, then end your turn.`;
+  return [prompt, footprintPolicy(p), reportPolicy, ...(a.name === 'worker' ? [consultPolicy] : []),
+    ...(consulted ? [`Read the advice marked \`${adviceMark(consulted)}\` or the Bridge comment about this request in Lific, then continue your work.`] : []),
+  ].join('\n\n');
+}
 // p.setup: a shell command that prepares a new issue worktree (toolchain, LSP config, submodules) before the agent's
 // session and its MCP servers start in it. null = done or nothing to do; otherwise the tail of what it printed.
 // ponytail: it runs inside the tick with no timeout, so a slow setup delays every other issue; make it async if that hurts.
@@ -582,16 +625,18 @@ function watchTab(key, r) {
   r.watch = made.tab.tab_id;
   H('pane', 'run', made.root_pane.pane_id, `BATON_CONFIG='${CFG_FILE}' node watch.mjs ${key}`);
 }
-function start(p, i, runs, a) {
-  // Another agent on the issue = a new session in the same worktree; so is a session that never started.
-  const r = runs[i.identifier] ??= { n: 0 }, handed = !sameAgent(r, a);
-  const first = handed || !(a.provider === 'claude' ? sessionFile(r) : r.session);
+function start(p, i, runs, a, request) {
+  const r = runs[i.identifier] ??= { n: 0 }, handed = !sameAssignment(r, a, i);
+  const { session, workerSession } = runSession(r, a);
+  const first = !session || (a.provider === 'claude' && !sessionFile({ session }));
+  const consulted = a.name === 'worker' && r.agent === 'advisor' ? r.advisorRequest : null;
   if (handed) Object.assign(r, { agent: a.name, n: 0 });
   r.provider = a.provider;
-  if (first) r.session = a.provider === 'claude' ? randomUUID() : null;
+  r.session = first ? (a.provider === 'claude' ? randomUUID() : null) : session;
+  if (workerSession) r.workerSession = workerSession; else delete r.workerSession;
+  if (request) r.advisorRequest = request.id; else delete r.advisorRequest;
   if (!(r.wt ??= worktree(p, i.identifier))) { delete runs[i.identifier]; i.labels.push(CFG.humanLabel); return; } // parked on the next tick
-  const prompt = (first ? firstPrompt(a, p, i)
-    : `Continue issue ${i.identifier}: read its new comments and its labels first.`) + `\n\n${footprintPolicy(p)}\n\n${reportPolicy}`;
+  const prompt = runPrompt(a, p, i, first, request, consulted);
   mkdirSync(`${DIR}/logs`, { recursive: true });
   // A new run reads every comment on its own; the inbox is for what comes while it runs (listen()).
   const last = try_(() => tj('comment', 'list', i.identifier, '--limit', '1')); // null: this run hears nothing new
@@ -599,7 +644,7 @@ function start(p, i, runs, a) {
   const logFile = `${DIR}/logs/${i.identifier}.log`, out = openSync(logFile, 'a');
   r.pos ??= statSync(logFile).size; // an earlier life of this issue (before a fresh restart) is already forwarded
   r.from = statSync(logFile).size; // where this run's part of the log starts (limitedUntil)
-  const guidance = a.provider !== 'claude' ? `\nRead the latest comments with lific comment list ${i.identifier} before handing off or closing the issue.` : '';
+  const guidance = a.provider !== 'claude' && a.name !== 'advisor' ? `\nRead the latest comments with lific comment list ${i.identifier} before handing off or closing the issue.` : '';
   const [bin, ...args] = runCommand(a, r.session, first, HOOKS, prompt + guidance, CFG.agent);
   const child = spawn(bin, args, { cwd: r.wt, detached: true, stdio: ['ignore', out, out],
     env: agentEnv(process.env, { LIFIC_URL: CFG.lific.url, PATH: agentPath(`${DIR}/bin`, r.wt, process.env.PATH), BATON_INBOX: inbox(i.identifier),
@@ -640,7 +685,9 @@ function listen(runs) {
 }
 function restartFresh(p, i, runs) {
   const killed = forget(p, i.identifier, runs);
-  relabel(i.identifier, 'remove', CFG.freshLabel);
+  const hasRequest = i.properties?.['advisor-request'] != null;
+  relabel(i.identifier, 'remove', CFG.freshLabel, ...(hasRequest ? ['--unset=advisor-request'] : []));
+  if (hasRequest) delete i.properties['advisor-request'];
   i.labels = i.labels.filter((l) => l !== CFG.freshLabel);
   log(null, 'fresh', i.identifier, 'next run starts with a new session and worktree', ...killed);
 }
@@ -858,7 +905,8 @@ function lands(projects, issues, byKey, statusOf, runs) {
 let last = { snap: null, refused: {}, empties: 0, at: 0 }; // the last wave: the issues it left, what stays refused, rounds in a row that started nothing, when
 let limit = 0; // until when the usage limit holds every start (ms); a restart forgets it and learns it again from one cut-off run
 function tick() {
-  const runs = loadRuns(), { o, agents } = team(loadAgents(), CFG.orchestrator), NOTIFIED = `${DIR}/notified.json`, notified = try_(() => JSON.parse(readFileSync(NOTIFIED, 'utf8'))) ?? [];
+  const runs = loadRuns(), profiles = team(loadAgents(), CFG.orchestrator), { o, agents } = profiles;
+  const NOTIFIED = `${DIR}/notified.json`, notified = try_(() => JSON.parse(readFileSync(NOTIFIED, 'utf8'))) ?? [];
   const listed = tj('project', 'list'), hidden = unseen(CFG.projects, listed.map((p) => p.name));
   if (hidden.length) log('unseen', 'unseen', hidden.join(', '), "not visible to baton's Lific user: add it as a member"); else seen.delete('unseen');
   const projects = Object.fromEntries(listed.filter((p) => CFG.projects[p.name])
@@ -931,13 +979,20 @@ function tick() {
   }
   const limited = Date.now() < limit;
   for (const i of issues.filter((x) => x.status === 'in_progress')) {
-    const r = runs[i.identifier], name = holder(i, r), a = agents.find((x) => x.name === name);
-    const why = whyNot(i, [], statusOf) ?? (a ? null : `no agent "${name}"`), step = runStep(alive(r), why, sameAgent(r, a) ? r.n : 0);
+    const r = runs[i.identifier], { name, agent: a } = issueAgent(i, r, profiles);
+    const why = whyNot(i, [], statusOf) ?? (a ? null : `no agent "${name}"`), step = runStep(alive(r), why, sameAssignment(r, a, i) ? r.n : 0);
     if (step === 'park') {
       if (!a) { comment(i.identifier, `Bridge: this issue names the agent "${name}", which does not exist. Agents: ${agents.map((x) => x.name).join(', ')}.`); relabel(i.identifier, 'add', CFG.humanLabel); }
       t('issue', 'update', i.identifier, '--status=todo'); i.status = 'todo';
       if (r) { r.n = 0; saveRuns(runs); }
       log(null, 'park', i.identifier, why);
+    } else if (step && name === 'advisor') {
+      const id = advisorRequest(i), { request, answer } = consultation(i, r, tj('comment', 'list', i.identifier, '--limit', '500'));
+      if (answer || !request || step === 'stuck') {
+        if (!answer) comment(i.identifier, `Bridge: advisor request ${id} ${request ? `ended after ${r.n} runs without an answer` : 'does not name a worker comment on this issue'}. Returning to worker.`);
+        t('issue', 'update', i.identifier, '--unset=advisor-request'); delete i.properties['advisor-request'];
+        log(null, 'advisor', i.identifier, `request ${id}`, answer ? `answered in comment ${answer.id}` : 'returned without an answer');
+      } else if (!limited) start(projects[i.project_id], i, runs, a, request);
     } else if (step === 'stuck') {
       comment(i.identifier, `Bridge: ${r.n} runs of ${name} in a row ended without closing the issue, a hand-off, a blocker or a question. Log: ${DIR}/logs/${i.identifier}.log`);
       relabel(i.identifier, 'add', CFG.humanLabel); i.labels.push(CFG.humanLabel);
@@ -971,13 +1026,14 @@ function tick() {
   if (!waiting.length) return;
   if (!o) throw new Error(`no orchestrator agent "${CFG.orchestrator ?? 'orchestrator'}" in agents/`);
   const out = orchestrate(projects, issues, waiting, agents, o, runs, statusOf, room), wave = picks(out, waiting.map((i) => i.identifier), agents.map((a) => a.name));
-  for (const { key, agent } of wave) {
+  for (const { key, agent: pickedAgent } of wave) {
     const i = byKey[key], p = projects[i.project_id], why = slots(issues) <= 0 ? 'no free slot' : whyNot(i, held, statusOf, p.sharedPaths, p.overlap);
     if (why) { log(null, 'wait', key, why); continue; }
     if (freshStep(i, false, 0) === 'on-assign') restartFresh(p, i, runs);
+    const consult = consulting(i, runs[key]), agent = consult ? 'worker' : pickedAgent;
     t('issue', 'update', key, '--status=active', `--set=agent=${agent}`); i.status = 'in_progress'; i.agent = agent;
     log(null, 'assign', key, p.repo, '->', agent, `footprint=${i.footprint.join(',')}`);
-    start(p, i, runs, agents.find((a) => a.name === agent));
+    if (!consult) start(p, i, runs, agents.find((a) => a.name === agent));
     held.push(i);
   }
   log(null, 'wave', wave.length ? wave.map((w) => w.key).join(',') : `nothing to start (${reason(out)})`, `of ${waiting.map((i) => i.identifier)}`);
