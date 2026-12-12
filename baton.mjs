@@ -672,6 +672,8 @@ function start(p, i, runs, a, request) {
   const consulted = isWorker(a.name) && r.agent === 'advisor' ? r.advisorRequest : null;
   if (handed) Object.assign(r, { agent: a.name, n: 0 });
   r.provider = a.provider;
+  r.model = a.model;
+  r.effort = a.provider === 'codex' ? a.codexEffort : a.provider === 'agy' ? a.agyEffort : undefined;
   r.session = first ? (a.provider === 'claude' ? randomUUID() : null) : session;
   if (workerSession) r.workerSession = workerSession; else delete r.workerSession;
   if (request) r.advisorRequest = request.id; else delete r.advisorRequest;

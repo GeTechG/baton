@@ -315,6 +315,7 @@ Baton contribute to that percentage, and any separate Codex logins used for plan
 and what not to do by hand. Install: `npx skills add GeTechG/baton` (add `-g` for all your projects).
 
 ## Tests
-- `node watch.mjs` — live view of what every running agent is doing (run it in a spare terminal pane);
-  `node watch.mjs <KEY>` — the detailed view of one issue, from the start of its log.
+- `node watch.mjs` — live view of what every running agent is doing (run it in a spare terminal pane).
+  `node watch.mjs <KEY>` shows one issue from the start of its log. Both show the model and configured reasoning effort
+  for active runs when available and on each new run that names a model.
 - `npm test` — pure logic (footprints, gates, run decisions, wave parsing, land queue and milestone decisions).

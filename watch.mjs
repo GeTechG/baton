@@ -76,6 +76,18 @@ export const plain = (e) => (e.kind === 'tool' ? `${e.tool} ${e.text}` : e.kind 
 export const lines = (key, raw, t) => say(raw).map((e) => `${c(2, t)} ${c(36, key)} ` +
   (e.kind === 'tool' ? `${c(33, e.tool)} ${e.text}` : e.kind === 'error' ? c(31, `  ✖ ${e.text}`) : c(1, e.text)));
 
+export function runModel(run) {
+  const model = run.model ?? run.usage?.model;
+  return model ? [model, run.effort ?? run.usage?.effort].filter(Boolean).join(' · ') : '';
+}
+
+export function activeRunLabels(runs, key) {
+  return Object.entries(runs).flatMap(([issue, run]) => {
+    if ((key && issue !== key) || !run.pid || run.from == null) return [];
+    const model = runModel(run);
+    return model ? [`◆ ${issue} · run #${run.total} · ${run.agent} · ${model}`] : [];
+  });
+}
 
 // The detailed view. One line of an agent log -> terminal lines in the manner of Claude Code's own screen: what the
 // agent said in full, every tool call with its main argument (the skill a Skill call loads, the command, the file),
@@ -115,14 +127,20 @@ async function main() {
     return size > from ? readFileSync(f).subarray(from).toString('utf8') : '';
   };
   console.log(c(2, `baton watch — ${KEY ?? DIR} — Ctrl+C to quit`));
+  let shown = new Set();
   for (;; await new Promise((r) => setTimeout(r, KEY ? 1000 : 3000))) {
     try {
       for (const l of fresh(`${DIR}/bridge.log`).split('\n').filter((x) => x && (!KEY || x.includes(` ${KEY} `)))) console.log(c(35, `baton  ${l}`));
-      if (KEY) { for (const raw of fresh(`${DIR}/logs/${KEY}.log`).split('\n')) for (const l of detail(raw, c)) console.log(l); continue; }
-      for (const f of existsSync(`${DIR}/logs`) ? readdirSync(`${DIR}/logs`).filter((x) => x.endsWith('.log')) : []) {
+      if (KEY) {
+        for (const raw of fresh(`${DIR}/logs/${KEY}.log`).split('\n')) for (const l of detail(raw, c)) console.log(l);
+      } else for (const f of existsSync(`${DIR}/logs`) ? readdirSync(`${DIR}/logs`).filter((x) => x.endsWith('.log')) : []) {
         const t = new Date().toTimeString().slice(0, 8);
         for (const raw of fresh(`${DIR}/logs/${f}`).split('\n').filter(Boolean)) for (const l of lines(f.slice(0, -4), raw, t)) console.log(l);
       }
+      const file = `${DIR}/runs.json`, runs = existsSync(file) ? JSON.parse(readFileSync(file, 'utf8')) : {};
+      const active = new Set(activeRunLabels(runs, KEY));
+      for (const label of active) if (!shown.has(label)) console.log(c(36, label));
+      shown = active;
     } catch (e) { console.log(c(31, `watch error: ${one(e.message, 120)}`)); }
   }
 }

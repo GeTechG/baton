@@ -527,6 +527,20 @@ test('watch: one line per tool call, quiet on clean results, loud on failures', 
   assert.deepEqual(lines('K-1', JSON.stringify({ type: 'system', subtype: 'init' }), ''), []);
 });
 
+test('watch: show the configured model for active runs, including Codex runs started before the change', async () => {
+  const { activeRunLabels, runModel } = await import('./watch.mjs');
+  const runs = {
+    'OS-1': { pid: 1, from: 0, total: 2, agent: 'worker', usage: { model: 'terra', effort: 'medium' } },
+    'OS-2': { pid: 2, from: 50, total: 1, agent: 'advisor', model: 'astra', effort: 'high' },
+    'OS-3': { pid: 3, total: 1, agent: 'worker', model: 'sol' },
+    'OS-4': { pid: 4, from: 0, total: 2, agent: 'worker' },
+  };
+  assert.deepEqual(activeRunLabels(runs), ['◆ OS-1 · run #2 · worker · terra · medium', '◆ OS-2 · run #1 · advisor · astra · high']);
+  assert.deepEqual(activeRunLabels(runs, 'OS-2'), ['◆ OS-2 · run #1 · advisor · astra · high']);
+  assert.deepEqual(activeRunLabels(runs, 'OS-3'), []);
+  assert.equal(runModel({ model: 'opus' }), 'opus');
+});
+
 test('watch: detailed view shows the skill, the command, the head of a result, full text and the outcome', async () => {
   const { detail, say } = await import('./watch.mjs');
   const ev = (type, content, extra = {}) => JSON.stringify({ type, message: { content }, ...extra });
