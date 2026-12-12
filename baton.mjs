@@ -23,6 +23,7 @@ import { appendFileSync, chmodSync, closeSync, existsSync, mkdirSync, mkdtempSyn
 import { homedir, tmpdir } from 'node:os';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { appendUsage, codexUsage } from './usage.mjs';
 import { plain, say } from './watch.mjs';
 
 // Relative paths in the config (lific.bin, stateDir, agents, path, worktrees) resolve against the baton checkout.
@@ -52,6 +53,24 @@ const relabel = (key, flag, label, ...extra) => { const go = () => t('issue', 'u
 const gh = (...a) => run('gh', a);
 const H = (...a) => JSON.parse(run('herdr', a) || '{}').result; // cfg.herdr; some commands (pane run) print nothing
 const try_ = (f) => { try { return f(); } catch { return null; } };
+
+const USAGE = `${DIR}/codex-usage.jsonl`;
+const USAGE_SCRIPT = fileURLToPath(new URL('./usage.mjs', import.meta.url));
+let usageWriteFailed = false, quotaCheckAt = -Infinity;
+function noteUsage(kind, fields) {
+  try { appendUsage(USAGE, kind, fields); usageWriteFailed = false; }
+  catch { if (!usageWriteFailed) console.warn('Could not write codex-usage.jsonl'); usageWriteFailed = true; }
+}
+function sampleQuota(profiles) {
+  const workers = [...profiles.agents, profiles.advisor].some((a) => a?.provider === 'codex');
+  if ((!workers && profiles.o?.provider !== 'codex') || Date.now() - quotaCheckAt < 15 * 60_000) return;
+  quotaCheckAt = Date.now();
+  const child = spawn(process.execPath, [USAGE_SCRIPT, '--sample', USAGE], {
+    cwd: tmpdir(), env: workers ? agentEnv(process.env) : process.env, stdio: ['ignore', 'ignore', 'inherit'],
+  });
+  child.on('error', () => console.warn('Could not start Codex quota sampler'));
+}
+const usageCall = (role, model, effort) => ({ id: randomUUID(), role, model, effort, startedAt: new Date().toISOString() });
 
 // ---- pure logic (tested in baton.test.mjs) ----
 // list() takes a property value or raw Haiku output: comma/newline separated, quotes/backticks/bullets/trailing
@@ -601,6 +620,8 @@ export const ownBranch = (ref, base) => { const b = ref?.trim().replace(/^refs\/
 // The issue's worktree, its processes and its session are gone; pushed work stays on its branch. Returns log words.
 // The worktree's local branch goes with it once origin/<base> contains it (it lives in the shared checkout, so it would pile up).
 function forget(p, key, runs) {
+  const r = runs[key];
+  if (r?.usage && r.from != null && !alive(r)) recordRunUsage(key, r, runOutput(key, r));
   const wt = runs[key]?.wt, killed = wt ? reap(wt) : 0, git = (...a) => run('git', ['-C', source(p), ...a]);
   if (runs[key]?.watch) try_(() => H('tab', 'close', runs[key].watch));
   if (wt) {
@@ -644,6 +665,7 @@ function start(p, i, runs, a, request) {
   const logFile = `${DIR}/logs/${i.identifier}.log`, out = openSync(logFile, 'a');
   r.pos ??= statSync(logFile).size; // an earlier life of this issue (before a fresh restart) is already forwarded
   r.from = statSync(logFile).size; // where this run's part of the log starts (limitedUntil)
+  if (a.provider === 'codex') r.usage = usageCall(a.name, a.model, a.codexEffort); else delete r.usage;
   const guidance = a.provider !== 'claude' && a.name !== 'advisor' ? `\nRead the latest comments with lific comment list ${i.identifier} before handing off or closing the issue.` : '';
   const [bin, ...args] = runCommand(a, r.session, first, HOOKS, prompt + guidance, CFG.agent);
   const child = spawn(bin, args, { cwd: r.wt, detached: true, stdio: ['ignore', out, out],
@@ -655,6 +677,10 @@ function start(p, i, runs, a, request) {
   child.unref(); r.pid = child.pid; r.n++; r.total = (r.total ?? 0) + 1; // n restarts at every hand-off, review or park; total names the run
   saveRuns(runs); // persist right away: a later throw in this tick must not orphan the process
   log(null, 'run', i.identifier, `#${r.total}`, a.name, first ? 'new session' : 'resumed', `pid ${r.pid}`, r.wt);
+}
+const runOutput = (key, r) => try_(() => readFileSync(`${DIR}/logs/${key}.log`).subarray(r.from).toString('utf8')) ?? '';
+function recordRunUsage(key, r, output) {
+  if (r.usage) noteUsage('call', { ...r.usage, issue: key, run: r.total, ...codexUsage(output) });
 }
 // The tracker's run log of an issue = the readable part of its agent log, forwarded once per tick.
 function forward(runs) {
@@ -697,19 +723,27 @@ function restartFresh(p, i, runs) {
 const agyOneShotSettings = JSON.stringify({ agentMode: '', toolPermission: 'strict',
   permissions: { deny: ['command(*)', 'write_file(*)', 'read_file(*)', 'mcp(*)', 'read_url(*)', 'execute_url(*)'] } });
 export const oneShot = (model) => ['-p', '--model', model, '--max-turns', '1', '--tools', '', '--strict-mcp-config'];
-export const codexOneShot = (model, effort) => ['exec', '--ephemeral', '--skip-git-repo-check', '--sandbox', 'read-only', '--ignore-user-config',
+export const codexOneShot = (model, effort, answer) => ['exec', '--ephemeral', '--skip-git-repo-check', '--sandbox', 'read-only', '--ignore-user-config',
   '--disable', 'shell_tool', '--disable', 'multi_agent', '--disable', 'apps', '--disable', 'view_image', '--disable', 'goals',
-  '-c', 'web_search="disabled"', ...codexReasoning(effort), ...(model ? ['--model', model] : []), '-'];
+  '-c', 'web_search="disabled"', ...codexReasoning(effort), ...(model ? ['--model', model] : []),
+  ...(answer ? ['--json', '--output-last-message', answer] : []), '-'];
 export const agyOneShot = (model, effort) => ['--input-format', 'text', '--output-format', 'text', '--disable-slash-commands',
   '--print-timeout', '120s', '--settings', agyOneShotSettings, ...(model ? ['--model', model] : []), ...(effort ? ['--effort', effort] : [])];
-function ask(provider, model, prompt, effort) {
+function ask(provider, model, prompt, effort, role) {
   const opts = { input: prompt, encoding: 'utf8', stdio: ['pipe', 'pipe', 'pipe'] };
   if (provider === 'claude') return execFileSync('claude', oneShot(model), opts);
   // Scheduling prompts contain the context they need. Keep checkout instructions and project MCP servers out.
   const cwd = mkdtempSync(resolve(tmpdir(), 'baton-plan-'));
-  const [bin, args] = provider === 'agy' ? ['agy', agyOneShot(model, effort)] : ['codex', codexOneShot(model, effort)];
-  try { return execFileSync(bin, args, { ...opts, cwd, timeout: 120_000 }); }
-  finally { rmSync(cwd, { recursive: true, force: true }); }
+  try {
+    const settings = { ...opts, cwd, timeout: 120_000 };
+    if (provider === 'agy') return execFileSync('agy', agyOneShot(model, effort), settings);
+    const answer = resolve(cwd, 'answer'), call = usageCall(role, model, effort);
+    let output = '';
+    try { output = execFileSync('codex', codexOneShot(model, effort, answer), settings); }
+    catch (e) { output = e.stdout?.toString() ?? ''; throw e; }
+    finally { noteUsage('call', { ...call, ...codexUsage(output) }); }
+    return try_(() => readFileSync(answer, 'utf8')) ?? '';
+  } finally { rmSync(cwd, { recursive: true, force: true }); }
 }
 function estimateFootprint(p, i, o) { // bounded, fresh LLM call; persisted on the issue
   const files = repoMap(gh('api', `repos/${p.repo}/git/trees/${p.base}?recursive=1`, '-q', '.tree[].path').split('\n'));
@@ -717,7 +751,7 @@ function estimateFootprint(p, i, o) { // bounded, fresh LLM call; persisted on t
     'Reply with ONLY a comma-separated list of repo paths this task will create or edit.';
   const provider = o?.provider ?? CFG.provider ?? 'claude';
   const effort = provider === 'codex' ? o?.codexEffort : provider === 'agy' ? o?.agyEffort : undefined;
-  const out = ask(provider, provider === 'claude' ? 'haiku' : o?.model, prompt, effort).trim(); // stdin: argv has a size limit
+  const out = ask(provider, provider === 'claude' ? 'haiku' : o?.model, prompt, effort, 'footprint').trim(); // stdin: argv has a size limit
   const fp = list(out);
   t('issue', 'update', i.identifier, `--set=footprint=${fp.join(', ')}`);
   log(null, 'footprint', i.identifier, fp.join(', '));
@@ -755,7 +789,7 @@ function orchestrate(projects, issues, waiting, agents, o, runs, statusOf, room)
     'For a separate human decision about an obsolete or unclear task, use `<KEY> human: <why>`. Use the duplicate form for all suspected duplicates. ' +
     'If you start nothing and add no such line, reply with one line saying why.';
   const effort = o.provider === 'codex' ? o.codexEffort : o.provider === 'agy' ? o.agyEffort : undefined;
-  return ask(o.provider, o.model || (o.provider === 'claude' ? 'sonnet' : null), prompt, effort);
+  return ask(o.provider, o.model || (o.provider === 'claude' ? 'sonnet' : null), prompt, effort, 'orchestrator');
 }
 
 // ---- p.milestone: one job at a time per project, detached under `timeout`: the milestone in a clean worktree at
@@ -906,6 +940,7 @@ let last = { snap: null, refused: {}, empties: 0, at: 0 }; // the last wave: the
 let limit = 0; // until when the usage limit holds every start (ms); a restart forgets it and learns it again from one cut-off run
 function tick() {
   const runs = loadRuns(), profiles = team(loadAgents(), CFG.orchestrator), { o, agents } = profiles;
+  sampleQuota(profiles);
   const NOTIFIED = `${DIR}/notified.json`, notified = try_(() => JSON.parse(readFileSync(NOTIFIED, 'utf8'))) ?? [];
   const listed = tj('project', 'list'), hidden = unseen(CFG.projects, listed.map((p) => p.name));
   if (hidden.length) log('unseen', 'unseen', hidden.join(', '), "not visible to baton's Lific user: add it as a member"); else seen.delete('unseen');
@@ -970,12 +1005,13 @@ function tick() {
   // A run the usage limit cut off is not one of them: it does not count, and no agent or wave starts until the limit
   // resets (it is the account's: every other run would hit it too).
   for (const [key, r] of Object.entries(runs).filter(([, x]) => x.from != null && !alive(x))) {
-    const output = try_(() => readFileSync(`${DIR}/logs/${key}.log`).subarray(r.from).toString('utf8')) ?? '';
+    const output = runOutput(key, r);
+    recordRunUsage(key, r, output);
     if (r.provider === 'codex') r.session = codexThread(output, r.session);
     else if (r.provider === 'agy') r.session = agySession(output, r.session);
     const until = limitedUntil(output, Date.now(), !process.env.AGENT_TZ || process.env.AGENT_TZ === process.env.TZ);
     if (until) { r.n = Math.max(0, r.n - 1); limit = Math.max(limit, until); log(null, 'limit', key, 'run not counted, agents wait until', new Date(limit).toISOString().slice(11, 16), 'UTC'); }
-    delete r.from; saveRuns(runs);
+    delete r.from; delete r.usage; saveRuns(runs);
   }
   const limited = Date.now() < limit;
   for (const i of issues.filter((x) => x.status === 'in_progress')) {

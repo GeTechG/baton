@@ -282,6 +282,22 @@ and access to the Lific server. For scheduling calls baton uses `codex` from PAT
 `--ephemeral --sandbox read-only --ignore-user-config` (or `agy` with `--input-format text --output-format text --disable-slash-commands --print-timeout 120s` and strict tool-denying `--settings`). Both send the prompt on stdin and read the final answer on stdout.
 Nothing project-specific lives in this repo: `config.json`, `.env` and `local/` are gitignored.
 
+## Measuring Codex usage
+
+Baton writes `state/codex-usage.jsonl` as new Codex calls finish. The log includes worker and advisor runs, wave selection
+and footprint estimates. Each call records its role, model, reasoning effort, timestamps and any token totals the CLI
+reports. An interrupted call can have missing token totals. The log records metadata without saving prompts or answers.
+
+Every 15 minutes the scheduler samples the main weekly Codex quota through `account/rateLimits/read` in a separate
+process. It uses the workers' CLI environment when the team has a Codex worker or advisor and the scheduler's environment
+when only planning uses Codex. If the account returns a weekly window, Baton records the used percentage and reset time.
+Sampling needs a working Codex CLI and ChatGPT login. A sampling error leaves scheduling and token logging available.
+
+Run `node usage.mjs` to see the latest observed reset window, the change in the account's weekly percentage, and tokens
+by role and model. When there are no quota snapshots, the report shows calls from the last seven days. Reasoning tokens
+are included in output tokens. The weekly percentage covers the account's shared Work and Codex usage. Calls outside
+Baton contribute to that percentage, and any separate Codex logins used for planning may have their own quota.
+
 ## Agent skill
 `skills/baton/SKILL.md` tells any coding agent (Claude Code, Codex, opencode, …) that a repo is run by baton + Lific
 and what not to do by hand. Install: `npx skills add GeTechG/baton` (add `-g` for all your projects).

@@ -4,6 +4,7 @@ import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { list, overlaps, meta, whyNot, clashes, landDefer, notifyStep, repoMap, freshStep, runStep, limitedUntil, agentEnv, agentPath, tail, holder, snapshot, refuse, stillRefused, again, fixes, offer, slots, offered, said, team, picks, reason, oneShot, profile, sameAgent, runCommand, codexThread, codexOneShot, agySession, agyOneShot, byBoard, footprintPolicy, approvedFootprint, firstPrompt, setup, reap, milestoneQueueEmpty, milestoneDue, landedWork, redStages, culprit, excerpt, fixIssue, landable, lateWork, landDue, probe, landStages, landCmd, bounced, news, inboxSettings, inboxHook, runMark, marked, lificWrapper, unseen, ownBranch, addTree } from './baton.mjs';
 import { advisorRequest, consulting, consultation, issueAgent, runPrompt, runSession } from './baton.mjs';
+import { codexUsage, jsonLines, usageSummary, weeklyQuota } from './usage.mjs';
 
 const issue = (key, props = {}, labels = [], project_id = 'app') => meta({ identifier: key, project_id, labels, status: 'todo',
   properties: { ...(props.fp == null ? {} : { footprint: props.fp }), ...(props.agent ? { agent: props.agent } : {}) }, blocked_by: props.bb });
@@ -117,6 +118,91 @@ test('Codex effort follows the worker on resume and the orchestrator on scheduli
   assert.deepEqual(settings(codexOneShot('example', 'medium')), ['model_reasoning_effort="medium"']);
   assert.deepEqual(settings(codexOneShot('example')), []);
   assert.deepEqual(settings(runCommand({ ...a, provider: 'claude' }, 'thread', true, hooks, 'prompt')), []);
+});
+
+test('Codex planning captures JSON usage and writes the final answer separately', () => {
+  assert.deepEqual(codexOneShot('sol', 'medium', '/tmp/answer').slice(-6),
+    ['--model', 'sol', '--json', '--output-last-message', '/tmp/answer', '-']);
+});
+
+test('Codex usage counts reported tokens and distinguishes incomplete calls with no telemetry', () => {
+  const line = (type, usage) => JSON.stringify({ type, usage });
+  const output = ['warning', line('item.completed', { input_tokens: 999 }),
+    line('turn.completed', { input_tokens: 120, cached_input_tokens: 90, output_tokens: 22, reasoning_output_tokens: 17 }),
+    line('turn.failed', { input_tokens: 10, output_tokens: 4 }), '{"type":"turn.completed"'].join('\n');
+  assert.deepEqual(codexUsage(output), { status: 'incomplete', tokens: {
+    input_tokens: 130, cached_input_tokens: 90, output_tokens: 26, reasoning_output_tokens: 17,
+  } });
+  assert.deepEqual(codexUsage(line('turn.completed', { input_tokens: 0 })), { status: 'completed', tokens: {
+    input_tokens: 0, cached_input_tokens: 0, output_tokens: 0, reasoning_output_tokens: 0,
+  } });
+  assert.deepEqual(codexUsage(line('turn.failed')), { status: 'incomplete', tokens: null });
+  assert.deepEqual(codexUsage(''), { status: 'incomplete', tokens: null });
+});
+
+test('Codex quota takes the week from the main account bucket, even when the five-hour bucket is absent', () => {
+  const week = { windowDurationMins: 10080, resetsAt: 1797555600, usedPercent: 21.5 };
+  const short = { ...week, windowDurationMins: 300, usedPercent: 80 };
+  const expected = { resetsAt: new Date(week.resetsAt * 1000).toISOString(), usedPercent: 21.5 };
+  assert.deepEqual(weeklyQuota({ rateLimits: { primary: week } }), expected);
+  assert.deepEqual(weeklyQuota({ rateLimits: { primary: short }, rateLimitsByLimitId: { codex: { primary: short, secondary: week } } }), expected);
+  assert.equal(weeklyQuota({ rateLimits: { primary: short } }), null);
+  assert.equal(weeklyQuota({ rateLimits: { limitId: 'other', primary: week } }), null);
+  assert.equal(weeklyQuota({ rateLimits: { primary: { ...week, resetsAt: null } } }), null);
+});
+
+test('usage report sums unique calls by role and model inside the observed reset window', () => {
+  const date = (n, time = '00:00:00') => `2026-12-${String(n).padStart(2, '0')}T${time}.000Z`;
+  const sample = (n, reset, usedPercent, resetTime) => ({ at: date(n), kind: 'weekly', resetsAt: date(reset, resetTime), usedPercent });
+  const call = (id, n, role, input_tokens) => ({ id, at: date(n), kind: 'call', role, model: 'test', effort: 'medium',
+    status: input_tokens == null ? 'incomplete' : 'completed', tokens: input_tokens == null ? null : { input_tokens } });
+  const first = sample(7, 13, 4, '00:00:30'), last = sample(10, 13, 26), old = sample(4, 6, 85);
+  const data = [old, first, last, sample(14, 20, 2), call('old', 5, 'worker', 999), call('r1', 7, 'worker', 100),
+    call('r1', 8, 'worker', 100), call('r2', 9, 'worker', null), call('r3', 9, 'advisor', 20), call('future', 13, 'worker', 999)];
+  const report = usageSummary(jsonLines(data.map((e) => JSON.stringify(e)).join('\n') + '\n{"at":'), Date.parse(date(11)));
+  assert.deepEqual(report.earliest, first);
+  assert.deepEqual(report.latest, last);
+  assert.equal(report.from, date(6));
+  assert.deepEqual(report.roles.map((r) => [r.role, r.calls, r.incomplete, r.unreported, r.tokens.input_tokens]),
+    [['worker', 2, 1, 1, 100], ['advisor', 1, 0, 0, 20]]);
+  const fallback = usageSummary(data.filter((e) => e.kind === 'call'), Date.parse(date(11)));
+  assert.equal(fallback.latest, undefined);
+  assert.equal(fallback.roles[0].tokens.input_tokens, 1099);
+});
+
+test('the quota sampler records a sanitized snapshot that the offline report can read', async () => {
+  const { mkdtempSync, readFileSync, rmSync, writeFileSync } = await import('node:fs');
+  const { tmpdir } = await import('node:os');
+  const { fileURLToPath } = await import('node:url');
+  const dir = mkdtempSync(`${tmpdir()}/baton-usage-test-`), usage = `${dir}/codex-usage.jsonl`;
+  const config = `${dir}/config.json`, cli = fileURLToPath(new URL('./usage.mjs', import.meta.url));
+  const resetsAt = Math.floor(Date.now() / 1000) + 3600;
+  try {
+    writeFileSync(`${dir}/codex`, `#!${process.execPath}
+const { createInterface } = require('node:readline');
+let initialized = false;
+createInterface({ input: process.stdin }).on('line', (line) => {
+  const { id, method } = JSON.parse(line);
+  if (method === 'initialize') console.log(JSON.stringify({ id, result: {} }));
+  if (method === 'initialized') initialized = true;
+  if (method === 'account/rateLimits/read' && initialized) {
+    console.log(JSON.stringify({ id, result: { rateLimits: {
+      primary: { windowDurationMins: 10080, usedPercent: 8, resetsAt: ${resetsAt} },
+      unrelated: 'do not record',
+    } } }));
+  }
+});
+`, { mode: 0o755 });
+    writeFileSync(config, JSON.stringify({ stateDir: dir }));
+    const env = { ...process.env, PATH: `${dir}:${process.env.PATH}`, BATON_CONFIG: config };
+    execFileSync(process.execPath, [cli, '--sample', usage], { env, timeout: 10_000 });
+    const [snapshot] = jsonLines(readFileSync(usage, 'utf8'));
+    assert.deepEqual(Object.keys(snapshot).sort(), ['at', 'kind', 'resetsAt', 'usedPercent']);
+    assert.equal(snapshot.kind, 'weekly');
+    assert.equal(snapshot.usedPercent, 8);
+    const report = execFileSync(process.execPath, [cli], { env, encoding: 'utf8', timeout: 10_000 });
+    assert.match(report, /Account: 8%/);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
 test('Codex gets its thread only from the startup event, including after a baton restart', () => {
