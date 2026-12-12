@@ -3,7 +3,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { list, overlaps, meta, whyNot, clashes, landDefer, notifyStep, repoMap, freshStep, runStep, limitedUntil, agentEnv, agentPath, tail, holder, snapshot, refuse, stillRefused, again, fixes, offer, slots, offered, said, team, picks, reason, oneShot, profile, sameAgent, runCommand, codexThread, codexOneShot, agySession, agyOneShot, byBoard, footprintPolicy, approvedFootprint, firstPrompt, setup, reap, milestoneQueueEmpty, milestoneDue, landedWork, redStages, culprit, excerpt, fixIssue, landable, lateWork, landDue, probe, landStages, landCmd, bounced, news, inboxSettings, inboxHook, runMark, marked, lificWrapper, unseen, ownBranch, addTree } from './baton.mjs';
-import { advisorRequest, consulting, consultation, issueAgent, runPrompt, runSession } from './baton.mjs';
+import { advisorRequest, agentProfiles, consulting, consultation, issueAgent, runPrompt, runSession } from './baton.mjs';
 import { codexUsage, jsonLines, usageSummary, weeklyQuota } from './usage.mjs';
 
 const issue = (key, props = {}, labels = [], project_id = 'app') => meta({ identifier: key, project_id, labels, status: 'todo',
@@ -120,16 +120,43 @@ test('Codex effort follows the worker on resume and the orchestrator on scheduli
   assert.deepEqual(settings(runCommand({ ...a, provider: 'claude' }, 'thread', true, hooks, 'prompt')), []);
 });
 
+test('Codex worker variants set Standard speed and pass their model and effort to subagents', async () => {
+  const { readFileSync } = await import('node:fs');
+  const worker = JSON.parse(readFileSync('agents/worker.json', 'utf8'));
+  const advisor = JSON.parse(readFileSync('agents/advisor.json', 'utf8'));
+  const profiles = team(agentProfiles([worker, advisor], 'codex'));
+  assert.deepEqual(profiles.agents.map((a) => [a.name, a.model, a.codexEffort]), [
+    ['worker', 'gpt-6.1-terra', 'medium'], ['worker-heavy', 'gpt-6.2-sol', 'medium'],
+  ]);
+  assert.equal(profiles.agents[1].instructions, profiles.agents[0].instructions);
+  for (const a of profiles.agents) for (const first of [true, false]) {
+    const argv = runCommand(a, 'thread', first, hooks, 'prompt');
+    assert.equal(argv[argv.indexOf('--model') + 1], a.model);
+    assert.ok(argv.includes('service_tier="default"'));
+    assert.ok(argv.includes(`agents.default_subagent_model="${a.model}"`));
+    assert.ok(argv.includes('agents.default_subagent_reasoning_effort="medium"'));
+  }
+  assert.ok(runCommand(profiles.advisor, null, true, hooks, 'prompt').includes('service_tier="default"'));
+  assert.ok(codexOneShot().includes('service_tier="default"'));
+  assert.deepEqual(team(agentProfiles([worker, advisor], 'agy')).agents.map((a) => a.name), ['worker']);
+  const local = { name: 'worker-heavy', model: 'local-sol', instructions: 'Local override' };
+  assert.equal(agentProfiles([worker, local], 'codex').find((a) => a.name === 'worker-heavy').model, 'local-sol');
+  const mixed = { ...worker, variants: [{ ...worker.variants[0], provider: 'agy', model: { agy: 'gemini-4-neon-high' } }] };
+  const heavy = agentProfiles([mixed], 'codex').find((a) => a.name === 'worker-heavy');
+  assert.deepEqual([heavy.provider, heavy.model, heavy.instructions], ['agy', 'gemini-4-neon-high', worker.instructions]);
+  assert.ok(!runCommand(heavy, null, true, hooks, 'prompt').some((arg) => arg.startsWith('agents.default_subagent_model=')));
+});
+
 test('Codex planning captures JSON usage and writes the final answer separately', () => {
   assert.deepEqual(codexOneShot('sol', 'medium', '/tmp/answer').slice(-6),
     ['--model', 'sol', '--json', '--output-last-message', '/tmp/answer', '-']);
 });
 
-test('Codex usage counts reported tokens and distinguishes incomplete calls with no telemetry', () => {
+test('Codex usage reads the latest total and distinguishes incomplete calls with no telemetry', () => {
   const line = (type, usage) => JSON.stringify({ type, usage });
   const output = ['warning', line('item.completed', { input_tokens: 999 }),
     line('turn.completed', { input_tokens: 120, cached_input_tokens: 90, output_tokens: 22, reasoning_output_tokens: 17 }),
-    line('turn.failed', { input_tokens: 10, output_tokens: 4 }), '{"type":"turn.completed"'].join('\n');
+    line('turn.failed', { input_tokens: 130, cached_input_tokens: 90, output_tokens: 26, reasoning_output_tokens: 17 }), '{"type":"turn.completed"'].join('\n');
   assert.deepEqual(codexUsage(output), { status: 'incomplete', tokens: {
     input_tokens: 130, cached_input_tokens: 90, output_tokens: 26, reasoning_output_tokens: 17,
   } });
@@ -138,6 +165,24 @@ test('Codex usage counts reported tokens and distinguishes incomplete calls with
   } });
   assert.deepEqual(codexUsage(line('turn.failed')), { status: 'incomplete', tokens: null });
   assert.deepEqual(codexUsage(''), { status: 'incomplete', tokens: null });
+});
+
+const codexStart = (thread_id) => JSON.stringify({ type: 'thread.started', thread_id });
+const codexDone = (input_tokens, cached_input_tokens = 0, output_tokens = 0, reasoning_output_tokens = 0) => JSON.stringify({
+  type: 'turn.completed', usage: { input_tokens, cached_input_tokens, output_tokens, reasoning_output_tokens },
+});
+
+test('a Codex resume subtracts the last total of the same thread', () => {
+  const history = [codexStart('worker'), codexDone(70, 40, 15, 7), codexStart('worker'), codexDone(100, 80, 24, 10),
+    codexStart('advisor'), codexDone(300, 200, 80, 10)].join('\n');
+  const output = [codexStart('worker'), codexDone(155, 120, 43, 16)].join('\n');
+  assert.deepEqual(codexUsage(output, history, true), { status: 'completed', tokens: {
+    input_tokens: 55, cached_input_tokens: 40, output_tokens: 19, reasoning_output_tokens: 6,
+  } });
+  assert.equal(codexUsage(output, '', true).tokens, null);
+  assert.equal(codexUsage([codexStart('worker'), codexDone(95)].join('\n'), history, true).tokens, null);
+  assert.equal(codexUsage([codexStart('other'), codexDone(155)].join('\n'), history, true).tokens, null);
+  assert.equal(codexUsage(output, history).tokens.input_tokens, 155);
 });
 
 test('Codex quota takes the week from the main account bucket, even when the five-hour bucket is absent', () => {
@@ -168,6 +213,20 @@ test('usage report sums unique calls by role and model inside the observed reset
   const fallback = usageSummary(data.filter((e) => e.kind === 'call'), Date.parse(date(11)));
   assert.equal(fallback.latest, undefined);
   assert.equal(fallback.roles[0].tokens.input_tokens, 1099);
+});
+
+test('usage report recovers legacy records from the issue log and counts new deltas as written', () => {
+  const log = [codexStart('worker'), codexDone(50), codexStart('advisor'), codexDone(123),
+    codexStart('worker'), codexDone(150), codexStart('worker'), codexDone(200),
+    codexStart('worker'), codexDone(200)].join('\n');
+  const at = '2026-12-13T00:00:00.000Z', now = Date.parse(at);
+  const call = (id, run, input_tokens, extra = {}) => ({ id, at, kind: 'call', role: 'worker', issue: 'OS-1', run,
+    status: 'completed', tokens: { input_tokens }, ...extra });
+  const rows = [call('fresh', 1, 50), call('advice', 2, 123, { role: 'advisor' }), call('resume', 3, 150),
+    call('ambiguous', 4, 200), call('new', 5, 25, { tokenScope: 'call' }), call('missing', 6, 600, { issue: 'OS-2' })];
+  const summary = usageSummary(rows, now, (key) => key === 'OS-1' ? log : '');
+  assert.deepEqual(summary.roles.map((r) => [r.role, r.calls, r.unreported, r.tokens.input_tokens]),
+    [['worker', 5, 2, 175], ['advisor', 1, 0, 123]]);
 });
 
 test('the quota sampler records a sanitized snapshot that the offline report can read', async () => {
@@ -545,12 +604,31 @@ test('advisor: a separate session leaves the worker thread available across atte
   const worker = { name: 'worker', provider: 'codex' }, advisor = { name: 'advisor', provider: 'agy' };
   const working = { agent: 'worker', provider: 'codex', session: 'worker-thread' };
   const toAdvisor = runSession(working, advisor);
-  assert.deepEqual(toAdvisor, { session: null, workerSession: { provider: 'codex', session: 'worker-thread' } });
+  assert.deepEqual(toAdvisor, { session: null, workerSession: { agent: 'worker', provider: 'codex', session: 'worker-thread' } });
   const advising = JSON.parse(JSON.stringify({ ...toAdvisor, agent: 'advisor', provider: 'agy', session: 'advisor-thread' }));
   assert.deepEqual(runSession(advising, advisor), toAdvisor);
   assert.deepEqual(runSession(advising, worker), { session: 'worker-thread' });
   assert.deepEqual(runSession(advising, { ...worker, provider: 'claude' }), { session: null });
   assert.deepEqual(runSession(working, { ...worker, name: 'reviewer' }), { session: null });
+  const old = { ...advising, workerSession: { provider: 'codex', session: 'worker-thread' } };
+  assert.deepEqual(runSession(old, worker), { session: 'worker-thread' });
+});
+
+test('the heavy worker can consult across providers and keep its own assignment and thread', () => {
+  const worker = { name: 'worker', provider: 'codex' }, heavy = { ...worker, name: 'worker-heavy' };
+  const advisor = { name: 'advisor', provider: 'agy' }, profiles = team([worker, heavy, advisor]);
+  const request = { agent: 'worker-heavy', properties: { 'advisor-request': '42' } };
+  assert.deepEqual(issueAgent(request, undefined, profiles), { name: 'advisor', agent: advisor });
+  const working = { agent: 'worker-heavy', provider: 'codex', session: 'sol-thread' };
+  const saved = { ...runSession(working, advisor), agent: 'advisor', provider: 'agy' };
+  assert.equal(holder({}, saved), 'worker-heavy');
+  assert.ok(consulting({}, saved));
+  assert.deepEqual(issueAgent({}, saved, profiles), { name: 'worker-heavy', agent: heavy });
+  assert.deepEqual(runSession(saved, heavy), { session: 'sol-thread' });
+  assert.deepEqual(runSession(saved, worker), { session: null });
+  const prompt = runPrompt(heavy, {}, { identifier: 'OS-1' }, false, undefined, 42);
+  assert.match(prompt, /advisor-request=<COMMENT-ID>/);
+  assert.match(prompt, /configured default model and reasoning effort/);
 });
 
 test('advisor: pass the exact request and accept a matching answer only from the current advisor run', () => {

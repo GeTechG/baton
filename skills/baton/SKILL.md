@@ -60,7 +60,7 @@ fighting the scheduler.
   found after landing (the milestone) is a new issue.
 - An issue that asks for a review is done when the review comes back clean: its findings are fixed in the same issue
   and the review is run again, not filed as new issues. Write "read-only" in the issue if you want only the report.
-- A `worker` can request a focused `advisor` consultation for a consequential decision within the agreed task. Post
+- A `worker` or `worker-heavy` can request a focused `advisor` consultation for a consequential decision within the agreed task. Post
   one question with the options, constraints, evidence and relevant files using `lific comment add <KEY> --json --content=...`.
   Set `lific issue update <KEY> --set advisor-request=<COMMENT-ID>` using the new comment's ID, then end the turn.
   The advisor uses the brief and relevant code in the same worktree, posts a recommendation with the marker from its

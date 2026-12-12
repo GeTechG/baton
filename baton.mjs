@@ -150,31 +150,48 @@ export const agentEnv = (env, extra = {}) => ({ ...Object.fromEntries(Object.ent
 export const agentPath = (bin, wt, path) => `${bin}:${wt}/node_modules/.bin:${path}`;
 // Who runs the issue next: the agent its `agent` property names, else the one that ran it last, else the base worker
 // (an issue a human set `active` by hand).
-export const holder = (i, r, dflt = 'worker') => i.agent ?? (r?.agent === 'advisor' ? 'worker' : r?.agent ?? dflt);
+const isWorker = (name) => name === 'worker' || name === 'worker-heavy';
+export const holder = (i, r, dflt = 'worker') => i.agent ?? (r?.agent === 'advisor' ? (r.workerSession?.agent ?? 'worker') : r?.agent ?? dflt);
 export const advisorRequest = (i) => {
   const id = Number(i.properties?.['advisor-request']);
   return Number.isSafeInteger(id) && id > 0 ? id : null;
 };
-export const consulting = (i, r) => holder(i, r) === 'worker' && (advisorRequest(i) !== null || r?.agent === 'advisor');
+export const consulting = (i, r) => isWorker(holder(i, r)) && (advisorRequest(i) !== null || r?.agent === 'advisor');
 // Bundled profiles carry provider-specific model defaults. A local profile may name its model directly.
 export function profile(a, fallback = 'claude') {
   const provider = a.provider ?? fallback;
   if (!['claude', 'codex', 'agy'].includes(provider)) throw new Error(`unknown agent provider "${provider}"`);
   return { ...a, provider, model: typeof a.model === 'string' ? a.model : a.model?.[provider] };
 }
+export function agentProfiles(all, fallback) {
+  const profiles = new Map(all.map((a) => [a.name, a]));
+  for (const [name, a] of profiles) profiles.set(name, profile(a, fallback));
+  for (const a of [...profiles.values()]) for (const variant of a.variants ?? []) {
+    if (profiles.has(variant.name)) continue;
+    const resolved = profile({ ...a, ...variant }, a.provider);
+    if (resolved.model) profiles.set(resolved.name, resolved);
+  }
+  return [...profiles.values()];
+}
 // Existing runs from before provider selection belong to Claude Code.
 export const sameAgent = (r, a) => !!a && r?.agent === a.name && (r.provider ?? 'claude') === a.provider;
 const sameAssignment = (r, a, i) => sameAgent(r, a) && (a.name !== 'advisor' || r.advisorRequest === advisorRequest(i));
 export function runSession(r, a) {
   if (a.name === 'advisor') {
-    const workerSession = r.agent === 'worker' && r.session ? { provider: r.provider ?? 'claude', session: r.session } : r.workerSession;
+    const workerSession = isWorker(r.agent) ? { agent: r.agent, provider: r.provider ?? 'claude', session: r.session } : r.workerSession;
     return { session: null, workerSession };
   }
-  if (a.name === 'worker' && r.agent === 'advisor' && r.workerSession?.provider === a.provider)
+  if (r.agent === 'advisor' && r.workerSession && a.name === (r.workerSession.agent ?? 'worker') && r.workerSession.provider === a.provider)
     return { session: r.workerSession.session };
   return { session: sameAgent(r, a) ? r.session : null };
 }
 const codexReasoning = (effort) => effort ? ['-c', `model_reasoning_effort=${JSON.stringify(effort)}`] : [];
+const codexStandard = ['-c', 'service_tier="default"'];
+function codexWorkerSettings(a) {
+  if (!isWorker(a.name)) return a.name === 'advisor' ? codexStandard : [];
+  return [...codexStandard, ...(a.model ? ['-c', `agents.default_subagent_model=${JSON.stringify(a.model)}`] : []),
+    ...(a.codexEffort ? ['-c', `agents.default_subagent_reasoning_effort=${JSON.stringify(a.codexEffort)}`] : [])];
+}
 const shellArg = (s) => "'" + s.replaceAll("'", "'\\''") + "'";
 const inboxEvents = ['PostToolUse', 'Stop'];
 export function inboxSettings(path) {
@@ -195,7 +212,7 @@ export function runCommand(a, session, first, hooks, prompt, cfg = {}) {
   if (a.provider === 'codex') {
     const cmd = cfg.codexCmd ?? ['codex', 'exec', '--approve-for-me'];
     const trust = cmd.includes('--trust') || cmd.includes('--ignore-user-config') ? [] : ['--trust'];
-    return [...cmd, ...trust, '--json', ...hooks.codex, ...model, ...codexReasoning(a.codexEffort),
+    return [...cmd, ...trust, '--json', ...hooks.codex, ...model, ...codexReasoning(a.codexEffort), ...codexWorkerSettings(a),
       ...(first ? [] : ['resume', session]), '--', prompt];
   }
   if (a.provider === 'agy') {
@@ -293,7 +310,7 @@ export const slots = (issues, max = CFG.maxWave) => max - issues.filter((i) => i
 // One WAITING issue as the orchestrator sees it (r = its run, if it was started before). Its blockers come with their
 // status: a description that still says "waits for X" must not outweigh the tracker. i.shares: the issues in work or
 // waiting its footprint overlaps (a project with `overlap` only).
-export const offered = (i, repo, r, statusOf) => `## ${i.identifier} [${repo}] ${i.title}\nstatus: ${r ? `started earlier by ${r.agent === 'advisor' ? 'worker' : r.agent}, parked` : 'todo (not started)'}; ` +
+export const offered = (i, repo, r, statusOf) => `## ${i.identifier} [${repo}] ${i.title}\nstatus: ${r ? `started earlier by ${r.agent === 'advisor' ? holder(i, r) : r.agent}, parked` : 'todo (not started)'}; ` +
   `labels: ${i.labels.join(', ') || '-'}; footprint: ${i.footprint.join(', ') || '-'}${i.shares?.length ? ` (overlaps ${i.shares.join(', ')})` : ''}; blockers: ${i.blockedBy.map((k) => `${k} (${statusOf(k)})`).join(', ') || 'none'}\n${i.description ?? ''}` +
   (i.duplicated_by?.length ? `\nDuplicate reports for this issue: ${i.duplicated_by.map((k) => `${k} (${statusOf(k)})`).join(', ')}` : '') +
   (i.said?.length ? `\nComments from people since (latest last; they may settle what the description leaves open):\n${i.said.map((c) => `- ${c}`).join('\n')}` : '');
@@ -310,7 +327,7 @@ export function team(all, who = 'orchestrator') {
 }
 export function issueAgent(i, r, { agents, advisor }) {
   const name = holder(i, r);
-  return name === 'worker' && advisorRequest(i) ? { name: 'advisor', agent: advisor }
+  return isWorker(name) && advisorRequest(i) ? { name: 'advisor', agent: advisor }
     : { name, agent: agents.find((a) => a.name === name) };
 }
 // Orchestrator reply, one `KEY agent-name` per line -> [{ key, agent }]; unknown keys/agents, repeats and prose are dropped.
@@ -478,7 +495,9 @@ export function runPrompt(a, p, i, first, request, consulted) {
   const prompt = first ? firstPrompt(a, p, i) : `Continue issue ${i.identifier}: read its new comments and its labels first.`;
   if (a.name === 'advisor') return `${prompt}\n\nConsultation request (Lific comment ${request.id}):\n\n${request.content}\n\n` +
     `Post your recommendation on this issue with a separate line \`${adviceMark(request.id)}\`, then end your turn.`;
-  return [prompt, footprintPolicy(p), reportPolicy, ...(a.name === 'worker' ? [consultPolicy] : []),
+  const delegation = isWorker(a.name) && a.provider === 'codex'
+    ? 'For any Codex subagents, use the configured default model and reasoning effort. Keep each delegated task focused.' : '';
+  return [prompt, footprintPolicy(p), reportPolicy, ...(isWorker(a.name) ? [consultPolicy] : []), ...(delegation ? [delegation] : []),
     ...(consulted ? [`Read the advice marked \`${adviceMark(consulted)}\` or the Bridge comment about this request in Lific, then continue your work.`] : []),
   ].join('\n\n');
 }
@@ -569,7 +588,7 @@ const alive = (r) => !!r?.pid && try_(() => process.kill(r.pid, 0)) === true;
 function loadAgents() {
   const dirs = [resolve(ROOT, 'agents'), resolve(ROOT, CFG.agents ?? 'local/agents')].filter(existsSync);
   const all = dirs.flatMap((d) => readdirSync(d).filter((f) => f.endsWith('.json')).sort().map((f) => JSON.parse(readFileSync(`${d}/${f}`, 'utf8'))));
-  return [...new Map(all.map((a) => [a.name, a])).values()].map((a) => profile(a, CFG.provider));
+  return agentProfiles(all, CFG.provider);
 }
 
 // The local checkout the issue worktrees hang off: the configured one (p.path), else baton's own clone.
@@ -621,7 +640,7 @@ export const ownBranch = (ref, base) => { const b = ref?.trim().replace(/^refs\/
 // The worktree's local branch goes with it once origin/<base> contains it (it lives in the shared checkout, so it would pile up).
 function forget(p, key, runs) {
   const r = runs[key];
-  if (r?.usage && r.from != null && !alive(r)) recordRunUsage(key, r, runOutput(key, r));
+  if (r?.usage && r.from != null && !alive(r)) finishRunOutput(key, r);
   const wt = runs[key]?.wt, killed = wt ? reap(wt) : 0, git = (...a) => run('git', ['-C', source(p), ...a]);
   if (runs[key]?.watch) try_(() => H('tab', 'close', runs[key].watch));
   if (wt) {
@@ -650,7 +669,7 @@ function start(p, i, runs, a, request) {
   const r = runs[i.identifier] ??= { n: 0 }, handed = !sameAssignment(r, a, i);
   const { session, workerSession } = runSession(r, a);
   const first = !session || (a.provider === 'claude' && !sessionFile({ session }));
-  const consulted = a.name === 'worker' && r.agent === 'advisor' ? r.advisorRequest : null;
+  const consulted = isWorker(a.name) && r.agent === 'advisor' ? r.advisorRequest : null;
   if (handed) Object.assign(r, { agent: a.name, n: 0 });
   r.provider = a.provider;
   r.session = first ? (a.provider === 'claude' ? randomUUID() : null) : session;
@@ -678,9 +697,15 @@ function start(p, i, runs, a, request) {
   saveRuns(runs); // persist right away: a later throw in this tick must not orphan the process
   log(null, 'run', i.identifier, `#${r.total}`, a.name, first ? 'new session' : 'resumed', `pid ${r.pid}`, r.wt);
 }
-const runOutput = (key, r) => try_(() => readFileSync(`${DIR}/logs/${key}.log`).subarray(r.from).toString('utf8')) ?? '';
-function recordRunUsage(key, r, output) {
-  if (r.usage) noteUsage('call', { ...r.usage, issue: key, run: r.total, ...codexUsage(output) });
+function finishRunOutput(key, r) {
+  const log = try_(() => readFileSync(`${DIR}/logs/${key}.log`));
+  const output = log?.subarray(r.from).toString('utf8') ?? '';
+  if (r.usage) {
+    const resumed = !!r.session;
+    const history = resumed ? log?.subarray(0, r.from).toString('utf8') : '';
+    noteUsage('call', { ...r.usage, issue: key, run: r.total, tokenScope: 'call', ...codexUsage(output, history, resumed) });
+  }
+  return output;
 }
 // The tracker's run log of an issue = the readable part of its agent log, forwarded once per tick.
 function forward(runs) {
@@ -725,7 +750,7 @@ const agyOneShotSettings = JSON.stringify({ agentMode: '', toolPermission: 'stri
 export const oneShot = (model) => ['-p', '--model', model, '--max-turns', '1', '--tools', '', '--strict-mcp-config'];
 export const codexOneShot = (model, effort, answer) => ['exec', '--ephemeral', '--skip-git-repo-check', '--sandbox', 'read-only', '--ignore-user-config',
   '--disable', 'shell_tool', '--disable', 'multi_agent', '--disable', 'apps', '--disable', 'view_image', '--disable', 'goals',
-  '-c', 'web_search="disabled"', ...codexReasoning(effort), ...(model ? ['--model', model] : []),
+  '-c', 'web_search="disabled"', ...codexStandard, ...codexReasoning(effort), ...(model ? ['--model', model] : []),
   ...(answer ? ['--json', '--output-last-message', answer] : []), '-'];
 export const agyOneShot = (model, effort) => ['--input-format', 'text', '--output-format', 'text', '--disable-slash-commands',
   '--print-timeout', '120s', '--settings', agyOneShotSettings, ...(model ? ['--model', model] : []), ...(effort ? ['--effort', effort] : [])];
@@ -1005,8 +1030,7 @@ function tick() {
   // A run the usage limit cut off is not one of them: it does not count, and no agent or wave starts until the limit
   // resets (it is the account's: every other run would hit it too).
   for (const [key, r] of Object.entries(runs).filter(([, x]) => x.from != null && !alive(x))) {
-    const output = runOutput(key, r);
-    recordRunUsage(key, r, output);
+    const output = finishRunOutput(key, r);
     if (r.provider === 'codex') r.session = codexThread(output, r.session);
     else if (r.provider === 'agy') r.session = agySession(output, r.session);
     const until = limitedUntil(output, Date.now(), !process.env.AGENT_TZ || process.env.AGENT_TZ === process.env.TZ);
@@ -1025,7 +1049,7 @@ function tick() {
     } else if (step && name === 'advisor') {
       const id = advisorRequest(i), { request, answer } = consultation(i, r, tj('comment', 'list', i.identifier, '--limit', '500'));
       if (answer || !request || step === 'stuck') {
-        if (!answer) comment(i.identifier, `Bridge: advisor request ${id} ${request ? `ended after ${r.n} runs without an answer` : 'does not name a worker comment on this issue'}. Returning to worker.`);
+        if (!answer) comment(i.identifier, `Bridge: advisor request ${id} ${request ? `ended after ${r.n} runs without an answer` : 'does not name a worker comment on this issue'}. Returning to ${holder(i, r)}.`);
         t('issue', 'update', i.identifier, '--unset=advisor-request'); delete i.properties['advisor-request'];
         log(null, 'advisor', i.identifier, `request ${id}`, answer ? `answered in comment ${answer.id}` : 'returned without an answer');
       } else if (!limited) start(projects[i.project_id], i, runs, a, request);
@@ -1066,7 +1090,7 @@ function tick() {
     const i = byKey[key], p = projects[i.project_id], why = slots(issues) <= 0 ? 'no free slot' : whyNot(i, held, statusOf, p.sharedPaths, p.overlap);
     if (why) { log(null, 'wait', key, why); continue; }
     if (freshStep(i, false, 0) === 'on-assign') restartFresh(p, i, runs);
-    const consult = consulting(i, runs[key]), agent = consult ? 'worker' : pickedAgent;
+    const consult = consulting(i, runs[key]), agent = consult ? holder(i, runs[key]) : pickedAgent;
     t('issue', 'update', key, '--status=active', `--set=agent=${agent}`); i.status = 'in_progress'; i.agent = agent;
     log(null, 'assign', key, p.repo, '->', agent, `footprint=${i.footprint.join(',')}`);
     if (!consult) start(p, i, runs, agents.find((a) => a.name === agent));

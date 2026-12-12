@@ -71,11 +71,11 @@ project turns on the land queue (`land`, below): then baton merges, gates and pu
 - **Hand-offs:** the issue's `agent` property names the agent that holds it. baton sets it when it starts the issue;
   an agent passes the issue on with `lific issue update <KEY> --set agent=<name>` when the repo's rules say so, and the
   next run is that agent's (a new session in the same worktree).
-- **Consultations** let `worker` ask the stronger `advisor` profile one consequential technical question. The worker
+- **Consultations** let `worker` or `worker-heavy` ask the stronger `advisor` profile one consequential technical question. The worker
   posts a brief with the decision, constraints, options, evidence and relevant paths, then sets `advisor-request`
   to the brief's Lific comment ID and ends its turn. Baton gives the advisor that brief in a separate session in the same
   worktree. The advisor checks relevant code and posts a recommendation. Baton clears the request and resumes the
-  worker's saved session. The issue stays with `worker` and keeps its wave slot and footprint during the consultation.
+  requesting worker's saved session. The issue stays with that worker and keeps its wave slot and footprint during the consultation.
   Regular hard gates still apply. If the advisor runs out of attempts, Baton records the failure and returns to the
   worker. The orchestrator can assign regular agents. The advisor runs only on a worker's consultation request.
 - **Herdr mode** (`"herdr": true` in `config.json`): every issue that runs gets a tab in a [Herdr](https://herdr.dev)
@@ -252,9 +252,18 @@ The orchestrator's provider handles both wave selection and footprint estimation
 as a model name for the selected provider, or as an object keyed by provider. Check any local profiles with a fixed
 model name when switching providers. Set `codexEffort` or `agyEffort` in each agent's JSON profile to choose its reasoning effort
 (for `agy`, use `agyEffort` only with a base model slug — `agy` rejects `--effort` alongside an effort-suffixed slug such as `gemini-4-neon-high`).
-The bundled Claude worker uses `claude-sonnet-5-5`, and the advisor uses `claude-opus-5-5`.
-The bundled Codex worker and orchestrator use `gpt-6.2-sol` at `medium` effort. The advisor uses `gpt-6.3-astra`
-at `high` effort. The bundled `agy` worker and orchestrator use `gemini-4-neon-medium`, and the advisor uses
+The bundled Claude worker and advisor use `claude-opus-5-5`.
+With Codex, `worker` uses `gpt-6.1-terra` at `medium` effort for routine work, and `worker-heavy` uses `gpt-6.2-sol`
+at `medium` effort for complex implementation. The orchestrator uses `gpt-6.2-sol` at `medium` effort and chooses
+between these profiles using the project rules and issue scope. The advisor uses `gpt-6.3-astra` at `high` effort.
+These runs use Standard speed. Each worker sets its own model and effort as the default for its Codex subagents.
+Custom Codex agent definitions can override those defaults, so use the corresponding worker settings for any custom agents
+that participate in this routing. `worker-heavy` is a `variants` entry in `agents/worker.json` and inherits the worker's
+instructions and provider by default. A variant can set its own `provider` and can use a fixed model or a model map keyed by
+provider. The bundled variant has a Codex model. To configure `worker-heavy` for another provider, customize the variant in
+a local `worker` profile or add a complete `worker-heavy` profile in your local agents directory.
+
+The bundled `agy` worker and orchestrator use `gemini-4-neon-medium`, and the advisor uses
 `gemini-4-neon-high`. Override the advisor's model or provider with `local/agents/advisor.json`.
 
 Claude workers use `agent.cmd` and Claude's session and hook flags. Codex workers use `codex exec --approve-for-me --trust --json`
@@ -286,7 +295,9 @@ Nothing project-specific lives in this repo: `config.json`, `.env` and `local/` 
 
 Baton writes `state/codex-usage.jsonl` as new Codex calls finish. The log includes worker and advisor runs, wave selection
 and footprint estimates. Each call records its role, model, reasoning effort, timestamps and any token totals the CLI
-reports. An interrupted call can have missing token totals. The log records metadata without saving prompts or answers.
+reports. For a resumed thread, Baton subtracts its previous token total from the cumulative total reported by Codex.
+An interrupted call or a resume without a baseline can have missing token totals. The log records metadata without
+saving prompts or answers.
 
 Every 15 minutes the scheduler samples the main weekly Codex quota through `account/rateLimits/read` in a separate
 process. It uses the workers' CLI environment when the team has a Codex worker or advisor and the scheduler's environment
@@ -294,7 +305,8 @@ when only planning uses Codex. If the account returns a weekly window, Baton rec
 Sampling needs a working Codex CLI and ChatGPT login. A sampling error leaves scheduling and token logging available.
 
 Run `node usage.mjs` to see the latest observed reset window, the change in the account's weekly percentage, and tokens
-by role and model. When there are no quota snapshots, the report shows calls from the last seven days. Reasoning tokens
+by role and model. The report also corrects older cumulative records using the original issue logs when it can match
+them. When there are no quota snapshots, the report shows calls from the last seven days. Reasoning tokens
 are included in output tokens. The weekly percentage covers the account's shared Work and Codex usage. Calls outside
 Baton contribute to that percentage, and any separate Codex logins used for planning may have their own quota.
 
