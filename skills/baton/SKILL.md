@@ -41,6 +41,12 @@ fighting the scheduler.
   schedules the issue when the paths are available. Use the request property by itself for this workflow.
   Keep the requested paths within the agreed task.
 - Don't touch an issue worktree (`<checkout>.wt/<KEY>`) that is not yours.
+- When already scoped issues in the same project genuinely need joint verification or landing, one worker may coordinate
+  their fixes without asking a human to choose an order. Record the shared plan and ownership on the related issues and
+  coordinate with any existing worker before touching its work. Keep footprints and dependency links accurate and avoid
+  circular blockers. Verify the combined candidate through the project's required gate, follow its handoff and land queue
+  rules, and close related issues only when their fixes land. Preserve human review gates and independent or cross-project
+  dependencies.
 - An issue is done as planned. What comes up on the way: same area, small and needing no decision — done in the same
   issue and mentioned in the comment; same area but larger, or unrelated — a separate issue; work for another project —
   an issue there, linked as a blocker of the one that needs it. All filed as `todo`, none started by hand. Don't create a

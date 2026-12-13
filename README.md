@@ -68,6 +68,12 @@ project turns on the land queue (`land`, below): then baton merges, gates and pu
 - **Hand-offs:** the issue's `agent` property names the agent that holds it. baton sets it when it starts the issue;
   an agent passes the issue on with `lific issue update <KEY> --set agent=<name>` when the repo's rules say so, and the
   next run is that agent's (a new session in the same worktree).
+- **Joint delivery:** when already scoped issues in one project genuinely need joint verification or landing, one worker
+  can coordinate their fixes without a human choosing an order. It records the shared plan and ownership on the issues,
+  coordinates with any existing worker before touching its work, keeps footprints and dependency links accurate without
+  circular blockers, and verifies the combined candidate through the project's required gate. The project's handoff,
+  land queue and human review rules still apply; related issues close only when their fixes land. Independent and
+  cross-project dependencies remain in place. This is worker guidance; scheduling and merge rules do not change.
 - **Consultations** let `worker` or `worker-heavy` ask the stronger `advisor` profile one consequential technical question. The worker
   posts a brief with the decision, constraints, options, evidence and relevant paths, then sets `advisor-request`
   to the brief's Lific comment ID and ends its turn. Baton gives the advisor that brief in a separate session in the same
