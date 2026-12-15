@@ -5,6 +5,7 @@ import { execFileSync } from 'node:child_process';
 import { list, overlaps, meta, whyNot, clashes, landDefer, notifyStep, repoMap, freshStep, runStep, limitedUntil, agentEnv, agentPath, tail, holder, snapshot, refuse, stillRefused, again, fixes, offer, slots, offered, said, team, picks, reason, oneShot, profile, sameAgent, runCommand, codexThread, codexOneShot, agySession, agyOneShot, byBoard, footprintPolicy, requestedFootprint, firstPrompt, setup, reap, milestoneQueueEmpty, milestoneDue, landedWork, redStages, culprit, excerpt, fixIssue, landable, lateWork, landDue, probe, landStages, landCmd, bounced, news, inboxSettings, inboxHook, runMark, marked, lificWrapper, unseen, ownBranch, addTree } from './baton.mjs';
 import { advisorRequest, agentProfiles, consulting, consultation, issueAgent, runPrompt, runSession } from './baton.mjs';
 import { codexUsage, jsonLines, usageSummary, weeklyQuota } from './usage.mjs';
+import { checkPreview } from './scripts/check-log.mjs';
 
 const issue = (key, props = {}, labels = [], project_id = 'app') => meta({ identifier: key, project_id, labels, status: 'todo',
   properties: { ...(props.fp == null ? {} : { footprint: props.fp }), ...(props.agent ? { agent: props.agent } : {}) }, blocked_by: props.bb });
@@ -120,31 +121,97 @@ test('Codex effort follows the worker on resume and the orchestrator on scheduli
   assert.deepEqual(settings(runCommand({ ...a, provider: 'claude' }, 'thread', true, hooks, 'prompt')), []);
 });
 
-test('Codex worker variants set Standard speed and pass their model and effort to subagents', async () => {
+test('Codex worker variants set Standard speed, bounded context and matching subagent settings', async () => {
   const { readFileSync } = await import('node:fs');
   const worker = JSON.parse(readFileSync('agents/worker.json', 'utf8'));
   const advisor = JSON.parse(readFileSync('agents/advisor.json', 'utf8'));
   const profiles = team(agentProfiles([worker, advisor], 'codex'));
   assert.deepEqual(profiles.agents.map((a) => [a.name, a.model, a.codexEffort]), [
-    ['worker', 'gpt-6.1-terra', 'medium'], ['worker-heavy', 'gpt-6.2-sol', 'medium'],
+    ['worker', 'gpt-6.1-terra', 'medium'], ['worker-focused', 'gpt-6.1-terra', 'high'], ['worker-heavy', 'gpt-6.2-sol', 'medium'],
   ]);
-  assert.equal(profiles.agents[1].instructions, profiles.agents[0].instructions);
+  const thresholds = { worker: 160000, 'worker-focused': 200000, 'worker-heavy': 240000 };
   for (const a of profiles.agents) for (const first of [true, false]) {
+    assert.equal(a.instructions, worker.instructions);
     const argv = runCommand(a, 'thread', first, hooks, 'prompt');
     assert.equal(argv[argv.indexOf('--model') + 1], a.model);
     assert.ok(argv.includes('service_tier="default"'));
     assert.ok(argv.includes(`agents.default_subagent_model="${a.model}"`));
-    assert.ok(argv.includes('agents.default_subagent_reasoning_effort="medium"'));
+    assert.ok(argv.includes(`agents.default_subagent_reasoning_effort="${a.codexEffort}"`));
+    assert.ok(argv.includes('tool_output_token_limit=4000'));
+    assert.ok(argv.includes(`model_auto_compact_token_limit=${thresholds[a.name]}`));
   }
   assert.ok(runCommand(profiles.advisor, null, true, hooks, 'prompt').includes('service_tier="default"'));
   assert.ok(codexOneShot().includes('service_tier="default"'));
-  assert.deepEqual(team(agentProfiles([worker, advisor], 'agy')).agents.map((a) => a.name), ['worker']);
+  assert.ok(runCommand({ name: 'worker', provider: 'codex', codexCompactTokens: 80000 }, null, true, hooks, 'prompt').includes('model_auto_compact_token_limit=80000'));
+  assert.ok(runCommand({ name: 'custom', provider: 'codex', compactTokens: 80000 }, null, true, hooks, 'prompt').includes('model_auto_compact_token_limit=80000'));
   const local = { name: 'worker-heavy', model: 'local-sol', instructions: 'Local override' };
   assert.equal(agentProfiles([worker, local], 'codex').find((a) => a.name === 'worker-heavy').model, 'local-sol');
-  const mixed = { ...worker, variants: [{ ...worker.variants[0], provider: 'agy', model: { agy: 'gemini-4-neon-high' } }] };
+  const mixed = { ...worker, variants: [{ ...worker.variants.find((a) => a.name === 'worker-heavy'), provider: 'agy', model: { agy: 'gemini-4-neon-high' } }] };
   const heavy = agentProfiles([mixed], 'codex').find((a) => a.name === 'worker-heavy');
   assert.deepEqual([heavy.provider, heavy.model, heavy.instructions], ['agy', 'gemini-4-neon-high', worker.instructions]);
   assert.ok(!runCommand(heavy, null, true, hooks, 'prompt').some((arg) => arg.startsWith('agents.default_subagent_model=')));
+});
+
+test('Claude and Antigravity resolve all worker tiers with their own CLI options', async () => {
+  const { readFileSync } = await import('node:fs');
+  const worker = JSON.parse(readFileSync('agents/worker.json', 'utf8'));
+  const advisor = JSON.parse(readFileSync('agents/advisor.json', 'utf8'));
+  const claude = team(agentProfiles([worker, advisor], 'claude'));
+  assert.deepEqual(claude.agents.map((a) => [a.name, a.model, a.claudeEffort]), [
+    ['worker', 'claude-sonnet-5-5', 'medium'], ['worker-focused', 'claude-sonnet-5-5', 'high'], ['worker-heavy', 'claude-opus-5-5', 'medium'],
+  ]);
+  assert.ok(runCommand(claude.advisor, null, true, hooks, 'prompt').includes('--effort'));
+  for (const a of claude.agents) for (const first of [true, false]) {
+    const argv = runCommand(a, 'session', first, hooks, 'prompt');
+    assert.equal(argv[argv.indexOf('--effort') + 1], a.claudeEffort);
+    assert.equal(argv[argv.indexOf('--autocompact') + 1], '200000');
+    assert.equal(argv[argv.indexOf(first ? '--session-id' : '--resume') + 1], 'session');
+    assert.ok(!argv.some((arg) => arg.startsWith('tool_output_token_limit=')));
+  }
+  const agy = team(agentProfiles([worker, advisor], 'agy'));
+  assert.deepEqual(agy.agents.map((a) => [a.name, a.model]), [
+    ['worker', 'gemini-4-hydrogen-medium'], ['worker-focused', 'gemini-4-neon-medium'], ['worker-heavy', 'gemini-4-neon-high'],
+  ]);
+  for (const a of agy.agents) for (const first of [true, false]) {
+    const argv = runCommand(a, 'session', first, hooks, 'prompt');
+    assert.equal(argv[argv.indexOf('--model') + 1], a.model);
+    assert.equal(argv.includes('--conversation'), !first);
+    assert.ok(!argv.includes('--effort') && !argv.includes('--autocompact'));
+    assert.ok(!argv.some((arg) => arg.startsWith('model_auto_compact_token_limit=')));
+  }
+});
+
+test('checks display a bounded, clean excerpt even for a huge line', () => {
+  const output = Buffer.from('first\n'.repeat(50) + 'x'.repeat(6000) + '\r\n\x1b[31merror\x1b[0m\n');
+  for (const [success, limit] of [[true, 1000], [false, 3000]]) {
+    const preview = checkPreview(output, true, success);
+    assert.ok(preview.length <= limit + '… earlier output in log\n'.length);
+    assert.match(preview, /earlier output in log/);
+    assert.match(preview, /\nerror$/);
+    assert.doesNotMatch(preview, /\x1b|first/);
+  }
+  assert.equal(checkPreview(Buffer.from('one\r\ntwo\n'), false, true), 'one\ntwo');
+  assert.equal(checkPreview(Buffer.from(''), false, false), '');
+});
+
+test('baton-check preserves argv, exit status and both streams in a private log', async (t) => {
+  const { mkdtempSync, readFileSync, rmSync, statSync } = await import('node:fs');
+  const { tmpdir } = await import('node:os'), { spawnSync } = await import('node:child_process');
+  const dir = mkdtempSync(`${tmpdir()}/baton check `);
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const check = (...args) => spawnSync(process.execPath, ['scripts/check-log.mjs', ...args], { env: { ...process.env, TMPDIR: dir }, encoding: 'utf8' });
+  const noisy = check(process.execPath, '-e', 'console.log(process.argv[1]); console.log("noise\\n".repeat(5000)); console.error("FAIL: check"); process.exitCode = 7', 'literal $argument; value');
+  assert.equal(noisy.status, 7);
+  assert.equal(noisy.stderr, '');
+  assert.match(noisy.stdout, /Exit status: 7[\s\S]*FAIL: check/);
+  assert.ok(noisy.stdout.length < 600);
+  const path = noisy.stdout.split('\n')[0].slice('Log: '.length);
+  assert.equal(statSync(path).mode & 0o777, 0o600);
+  assert.equal(readFileSync(path, 'utf8'), 'literal $argument; value\n' + 'noise\n'.repeat(5000) + '\nFAIL: check\n');
+  assert.notEqual(check(process.execPath, '-e', '').stdout.split('\n')[0], noisy.stdout.split('\n')[0]);
+  assert.equal(check(process.execPath, '-e', 'process.kill(process.pid, "SIGTERM")').status, 143);
+  assert.equal(check('timeout', '0.1', process.execPath, '-e', 'setInterval(() => {}, 1000)').status, 124);
+  assert.equal(check(`${dir}/missing-command`).status, 127);
 });
 
 test('Codex planning captures JSON usage and writes the final answer separately', () => {
@@ -633,21 +700,41 @@ test('advisor: a separate session leaves the worker thread available across atte
   assert.deepEqual(runSession(old, worker), { session: 'worker-thread' });
 });
 
-test('the heavy worker can consult across providers and keep its own assignment and thread', () => {
-  const worker = { name: 'worker', provider: 'codex' }, heavy = { ...worker, name: 'worker-heavy' };
-  const advisor = { name: 'advisor', provider: 'agy' }, profiles = team([worker, heavy, advisor]);
-  const request = { agent: 'worker-heavy', properties: { 'advisor-request': '42' } };
-  assert.deepEqual(issueAgent(request, undefined, profiles), { name: 'advisor', agent: advisor });
-  const working = { agent: 'worker-heavy', provider: 'codex', session: 'sol-thread' };
-  const saved = { ...runSession(working, advisor), agent: 'advisor', provider: 'agy' };
-  assert.equal(holder({}, saved), 'worker-heavy');
-  assert.ok(consulting({}, saved));
-  assert.deepEqual(issueAgent({}, saved, profiles), { name: 'worker-heavy', agent: heavy });
-  assert.deepEqual(runSession(saved, heavy), { session: 'sol-thread' });
-  assert.deepEqual(runSession(saved, worker), { session: null });
-  const prompt = runPrompt(heavy, {}, { identifier: 'OS-1' }, false, undefined, 42);
-  assert.match(prompt, /advisor-request=<COMMENT-ID>/);
-  assert.match(prompt, /configured default model and reasoning effort/);
+test('both worker variants can consult across providers and resume their own thread', () => {
+  const worker = { name: 'worker', provider: 'codex' }, advisor = { name: 'advisor', provider: 'agy' };
+  for (const name of ['worker-focused', 'worker-heavy']) {
+    const variant = { ...worker, name }, profiles = team([worker, variant, advisor]);
+    const request = { agent: name, properties: { 'advisor-request': '42' } };
+    assert.deepEqual(issueAgent(request, undefined, profiles), { name: 'advisor', agent: advisor });
+    const working = { agent: name, provider: 'codex', session: 'variant-thread' };
+    const saved = { ...runSession(working, advisor), agent: 'advisor', provider: 'agy' };
+    assert.equal(holder({}, saved), name);
+    assert.ok(consulting({}, saved));
+    assert.deepEqual(issueAgent({}, saved, profiles), { name, agent: variant });
+    assert.deepEqual(runSession(saved, variant), { session: 'variant-thread' });
+    assert.deepEqual(runSession(saved, worker), { session: null });
+    const prompt = runPrompt(variant, {}, { identifier: 'OS-1' }, false, undefined, 42);
+    assert.match(prompt, /advisor-request=<COMMENT-ID>/);
+    assert.match(prompt, /configured default model and reasoning effort/);
+  }
+});
+
+test('worker prompts limit context and offer a one-way hand-off even across providers', () => {
+  const i = { identifier: 'OS-1' }, heavy = { name: 'worker-heavy', provider: 'claude' };
+  const escalation = /lific issue update OS-1 --set agent=worker-heavy/;
+  for (const provider of ['codex', 'claude', 'agy']) {
+    const focused = { name: 'worker-focused', provider, instructions: 'Work.' };
+    for (const first of [true, false]) {
+      const result = runPrompt(focused, {}, i, first, undefined, undefined, [focused, heavy]);
+      assert.match(result, /baton-check timeout 1200 npm test/);
+      assert.match(result, /scratch note/);
+      assert.match(result, escalation);
+    }
+    assert.match(runPrompt(focused, {}, i, false), /lific comment list OS-1 --limit 10.*--offset/);
+    assert.doesNotMatch(runPrompt(focused, {}, i, false), escalation);
+    assert.doesNotMatch(runPrompt(heavy, {}, i, false, undefined, undefined, [focused, heavy]), escalation);
+    assert.deepEqual(runSession({ agent: focused.name, provider, session: 'focused-session' }, heavy), { session: null });
+  }
 });
 
 test('advisor: pass the exact request and accept a matching answer only from the current advisor run', () => {

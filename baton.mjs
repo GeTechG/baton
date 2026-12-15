@@ -150,7 +150,7 @@ export const agentEnv = (env, extra = {}) => ({ ...Object.fromEntries(Object.ent
 export const agentPath = (bin, wt, path) => `${bin}:${wt}/node_modules/.bin:${path}`;
 // Who runs the issue next: the agent its `agent` property names, else the one that ran it last, else the base worker
 // (an issue a human set `active` by hand).
-const isWorker = (name) => name === 'worker' || name === 'worker-heavy';
+const isWorker = (name) => ['worker', 'worker-focused', 'worker-heavy'].includes(name);
 export const holder = (i, r, dflt = 'worker') => i.agent ?? (r?.agent === 'advisor' ? (r.workerSession?.agent ?? 'worker') : r?.agent ?? dflt);
 export const advisorRequest = (i) => {
   const id = Number(i.properties?.['advisor-request']);
@@ -187,10 +187,20 @@ export function runSession(r, a) {
 }
 const codexReasoning = (effort) => effort ? ['-c', `model_reasoning_effort=${JSON.stringify(effort)}`] : [];
 const codexStandard = ['-c', 'service_tier="default"'];
+const agentEffort = (a) => a?.[`${a.provider}Effort`];
+const effortFlag = (effort) => effort ? ['--effort', effort] : [];
+function compactTokens(a) {
+  const tokens = typeof a.compactTokens === 'number' ? a.compactTokens : a.compactTokens?.[a.provider];
+  return tokens ?? (a.provider === 'codex' ? a.codexCompactTokens : undefined);
+}
 function codexWorkerSettings(a) {
-  if (!isWorker(a.name)) return a.name === 'advisor' ? codexStandard : [];
-  return [...codexStandard, ...(a.model ? ['-c', `agents.default_subagent_model=${JSON.stringify(a.model)}`] : []),
-    ...(a.codexEffort ? ['-c', `agents.default_subagent_reasoning_effort=${JSON.stringify(a.codexEffort)}`] : [])];
+  const compact = compactTokens(a);
+  const worker = isWorker(a.name);
+  return [...(worker || a.name === 'advisor' ? codexStandard : []),
+    ...(worker && a.model ? ['-c', `agents.default_subagent_model=${JSON.stringify(a.model)}`] : []),
+    ...(worker && a.codexEffort ? ['-c', `agents.default_subagent_reasoning_effort=${JSON.stringify(a.codexEffort)}`] : []),
+    ...(a.codexToolOutputTokens ? ['-c', `tool_output_token_limit=${a.codexToolOutputTokens}`] : []),
+    ...(compact ? ['-c', `model_auto_compact_token_limit=${compact}`] : [])];
 }
 const shellArg = (s) => "'" + s.replaceAll("'", "'\\''") + "'";
 const inboxEvents = ['PostToolUse', 'Stop'];
@@ -217,12 +227,13 @@ export function runCommand(a, session, first, hooks, prompt, cfg = {}) {
   }
   if (a.provider === 'agy') {
     const cmd = cfg.agyCmd ?? ['agy', '--dangerously-skip-permissions'];
-    const effort = a.agyEffort ? ['--effort', a.agyEffort] : [];
-    return [...cmd, '--output-format', 'stream-json', '--disable-slash-commands', ...model, ...effort,
+    return [...cmd, '--output-format', 'stream-json', '--disable-slash-commands', ...model, ...effortFlag(a.agyEffort),
       ...(first ? [] : ['--conversation', session]), `--print=${prompt}`];
   }
+  const compact = compactTokens(a);
   return [...(cfg.cmd ?? ['claude', '-p', '--output-format', 'stream-json', '--verbose', '--permission-mode', 'auto']),
-    ...model, first ? '--session-id' : '--resume', session, '--settings', hooks.claude, prompt];
+    ...model, ...effortFlag(a.claudeEffort), ...(compact ? ['--autocompact', String(compact)] : []),
+    first ? '--session-id' : '--resume', session, '--settings', hooks.claude, prompt];
 }
 const UUID = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
 // Codex assigns the thread id. Only the current run's own startup event may select the next session.
@@ -496,13 +507,24 @@ const consultPolicy = 'If a consequential technical decision within the current 
   'Use `lific comment add <KEY> --json --content=...` to record the question, constraints, options you considered, evidence you gathered, ' +
   'and the relevant files or symbols. Set `lific issue update <KEY> --set advisor-request=<COMMENT-ID>` with the new comment ID and end your turn. ' +
   'Baton returns you to this session after the consultation. Keep ownership of implementation and verification. Do not repeat a question already answered.';
-export function runPrompt(a, p, i, first, request, consulted) {
-  const prompt = first ? firstPrompt(a, p, i) : `Continue issue ${i.identifier}: read its new comments and its labels first.`;
+const contextPolicy = 'Use `baton-check <command> [args...]` for noisy builds and tests, e.g. `baton-check timeout 1200 npm test`. ' +
+  'It saves stdout and stderr to a file, prints an excerpt, and returns the command exit status. On failure, search the saved log for the failing check or error with `rg -n -m 8 -M 320 --max-columns-preview`, then read a small line range around the match. Reuse that log for diagnosis. ' +
+  'Start code inspection from the footprint and named symbols. List matching files, then read relevant ranges and path-scoped diffs. ' +
+  'When delegation saves work, pass only the relevant paths and ask for concise findings with evidence. ' +
+  'For long work, keep a short scratch note with the objective, changed files, verification commands and results with log paths, and next step. Use that note after compaction or a hand-off.';
+export function runPrompt(a, p, i, first, request, consulted, agents = []) {
+  const comments = `lific comment list ${i.identifier} --limit 10`;
+  const prompt = first ? firstPrompt(a, p, i) : `Continue issue ${i.identifier}: check its labels and read new comments with \`${comments}\`. Page back with \`--offset\` when needed to reach the last comment you saw.`;
   if (a.name === 'advisor') return `${prompt}\n\nConsultation request (Lific comment ${request.id}):\n\n${request.content}\n\n` +
     `Post your recommendation on this issue with a separate line \`${adviceMark(request.id)}\`, then end your turn.`;
   const delegation = isWorker(a.name) && a.provider === 'codex'
-    ? 'For any Codex subagents, use the configured default model and reasoning effort. Keep each delegated task focused.' : '';
-  return [prompt, footprintPolicy(p), reportPolicy, ...(isWorker(a.name) ? [consultPolicy] : []), ...(delegation ? [delegation] : []),
+    ? 'For any Codex subagents, use the configured default model and reasoning effort.' : '';
+  const canEscalate = isWorker(a.name) && a.name !== 'worker-heavy' && agents.some((candidate) => candidate.name === 'worker-heavy');
+  const escalation = canEscalate ? 'If a focused attempt leaves hard diagnosis or implementation blocked and the project allows this hand-off, ' +
+    'leave a brief on the issue with the worktree state, evidence, last check and log path, and next step. Then use ' +
+    `\`lific issue update ${i.identifier} --set agent=worker-heavy\` and stop. For a single decision you can implement yourself, use the advisor.` : '';
+  return [prompt, footprintPolicy(p), reportPolicy, contextPolicy, ...(isWorker(a.name) ? [consultPolicy] : []),
+    ...[delegation, escalation].filter(Boolean),
     ...(consulted ? [`Read the advice marked \`${adviceMark(consulted)}\` or the Bridge comment about this request in Lific, then continue your work.`] : []),
   ].join('\n\n');
 }
@@ -670,7 +692,7 @@ function watchTab(key, r) {
   r.watch = made.tab.tab_id;
   H('pane', 'run', made.root_pane.pane_id, `BATON_CONFIG='${CFG_FILE}' node watch.mjs ${key}`);
 }
-function start(p, i, runs, a, request) {
+function start(p, i, runs, a, agents, request) {
   const r = runs[i.identifier] ??= { n: 0 }, handed = !sameAssignment(r, a, i);
   const { session, workerSession } = runSession(r, a);
   const first = !session || (a.provider === 'claude' && !sessionFile({ session }));
@@ -678,21 +700,21 @@ function start(p, i, runs, a, request) {
   if (handed) Object.assign(r, { agent: a.name, n: 0 });
   r.provider = a.provider;
   r.model = a.model;
-  r.effort = a.provider === 'codex' ? a.codexEffort : a.provider === 'agy' ? a.agyEffort : undefined;
+  r.effort = agentEffort(a);
   r.session = first ? (a.provider === 'claude' ? randomUUID() : null) : session;
   if (workerSession) r.workerSession = workerSession; else delete r.workerSession;
   if (request) r.advisorRequest = request.id; else delete r.advisorRequest;
   if (!(r.wt ??= worktree(p, i.identifier))) { delete runs[i.identifier]; i.labels.push(CFG.humanLabel); return; } // parked on the next tick
-  const prompt = runPrompt(a, p, i, first, request, consulted);
+  const prompt = runPrompt(a, p, i, first, request, consulted, agents);
   mkdirSync(`${DIR}/logs`, { recursive: true });
-  // A new run reads every comment on its own; the inbox is for what comes while it runs (listen()).
+  // A new run checks existing comments itself; the inbox is for what comes while it runs (listen()).
   const last = try_(() => tj('comment', 'list', i.identifier, '--limit', '1')); // null: this run hears nothing new
   r.heard = last && Math.max(0, ...last.map((c) => c.id)); rmSync(inbox(i.identifier), { force: true });
   const logFile = `${DIR}/logs/${i.identifier}.log`, out = openSync(logFile, 'a');
   r.pos ??= statSync(logFile).size; // an earlier life of this issue (before a fresh restart) is already forwarded
   r.from = statSync(logFile).size; // where this run's part of the log starts (limitedUntil)
   if (a.provider === 'codex') r.usage = usageCall(a.name, a.model, a.codexEffort); else delete r.usage;
-  const guidance = a.provider !== 'claude' && a.name !== 'advisor' ? `\nRead the latest comments with lific comment list ${i.identifier} before handing off or closing the issue.` : '';
+  const guidance = a.provider !== 'claude' && a.name !== 'advisor' ? `\nCheck for new comments with lific comment list ${i.identifier} --limit 10 before handing off or closing. Page back if needed.` : '';
   const [bin, ...args] = runCommand(a, r.session, first, HOOKS, prompt + guidance, CFG.agent);
   const child = spawn(bin, args, { cwd: r.wt, detached: true, stdio: ['ignore', out, out],
     env: agentEnv(process.env, { LIFIC_URL: CFG.lific.url, PATH: agentPath(`${DIR}/bin`, r.wt, process.env.PATH), BATON_INBOX: inbox(i.identifier),
@@ -754,16 +776,16 @@ function restartFresh(p, i, runs) {
 // With tools the model may spend it on a look around and `claude -p` exits 1 with "Reached max turns".
 const agyOneShotSettings = JSON.stringify({ agentMode: '', toolPermission: 'strict',
   permissions: { deny: ['command(*)', 'write_file(*)', 'read_file(*)', 'mcp(*)', 'read_url(*)', 'execute_url(*)'] } });
-export const oneShot = (model) => ['-p', '--model', model, '--max-turns', '1', '--tools', '', '--strict-mcp-config'];
+export const oneShot = (model, effort) => ['-p', '--model', model, ...effortFlag(effort), '--max-turns', '1', '--tools', '', '--strict-mcp-config'];
 export const codexOneShot = (model, effort, answer) => ['exec', '--ephemeral', '--skip-git-repo-check', '--sandbox', 'read-only', '--ignore-user-config',
   '--disable', 'shell_tool', '--disable', 'multi_agent', '--disable', 'apps', '--disable', 'view_image', '--disable', 'goals',
   '-c', 'web_search="disabled"', ...codexStandard, ...codexReasoning(effort), ...(model ? ['--model', model] : []),
   ...(answer ? ['--json', '--output-last-message', answer] : []), '-'];
 export const agyOneShot = (model, effort) => ['--input-format', 'text', '--output-format', 'text', '--disable-slash-commands',
-  '--print-timeout', '120s', '--settings', agyOneShotSettings, ...(model ? ['--model', model] : []), ...(effort ? ['--effort', effort] : [])];
+  '--print-timeout', '120s', '--settings', agyOneShotSettings, ...(model ? ['--model', model] : []), ...effortFlag(effort)];
 function ask(provider, model, prompt, effort, role) {
   const opts = { input: prompt, encoding: 'utf8', stdio: ['pipe', 'pipe', 'pipe'] };
-  if (provider === 'claude') return execFileSync('claude', oneShot(model), opts);
+  if (provider === 'claude') return execFileSync('claude', oneShot(model, effort), opts);
   // Scheduling prompts contain the context they need. Keep checkout instructions and project MCP servers out.
   const cwd = mkdtempSync(resolve(tmpdir(), 'baton-plan-'));
   try {
@@ -782,7 +804,7 @@ function estimateFootprint(p, i, o) { // bounded, fresh LLM call; persisted on t
   const prompt = `Repo paths:\n${files}\n\nTask:\n${i.title}\n${i.description ?? ''}\n\n${p.footprintHint ?? ''}\n` +
     'Reply with ONLY a comma-separated list of repo paths this task will create or edit.';
   const provider = o?.provider ?? CFG.provider ?? 'claude';
-  const effort = provider === 'codex' ? o?.codexEffort : provider === 'agy' ? o?.agyEffort : undefined;
+  const effort = provider === 'claude' ? undefined : agentEffort(o);
   const out = ask(provider, provider === 'claude' ? 'haiku' : o?.model, prompt, effort, 'footprint').trim(); // stdin: argv has a size limit
   const fp = list(out);
   t('issue', 'update', i.identifier, `--set=footprint=${fp.join(', ')}`);
@@ -820,8 +842,7 @@ function orchestrate(projects, issues, waiting, agents, o, runs, statusOf, room)
     'A linked duplicate marked cancelled is resolved, even if an older comment asks for a decision about it. ' +
     'For a separate human decision about an obsolete or unclear task, use `<KEY> human: <why>`. Use the duplicate form for all suspected duplicates. ' +
     'If you start nothing and add no such line, reply with one line saying why.';
-  const effort = o.provider === 'codex' ? o.codexEffort : o.provider === 'agy' ? o.agyEffort : undefined;
-  return ask(o.provider, o.model || (o.provider === 'claude' ? 'sonnet' : null), prompt, effort, 'orchestrator');
+  return ask(o.provider, o.model || (o.provider === 'claude' ? 'sonnet' : null), prompt, agentEffort(o), 'orchestrator');
 }
 
 // ---- p.milestone: one job at a time per project, detached under `timeout`: the milestone in a clean worktree at
@@ -1057,12 +1078,12 @@ function tick() {
         if (!answer) comment(i.identifier, `Bridge: advisor request ${id} ${request ? `ended after ${r.n} runs without an answer` : 'does not name a worker comment on this issue'}. Returning to ${holder(i, r)}.`);
         t('issue', 'update', i.identifier, '--unset=advisor-request'); delete i.properties['advisor-request'];
         log(null, 'advisor', i.identifier, `request ${id}`, answer ? `answered in comment ${answer.id}` : 'returned without an answer');
-      } else if (!limited) start(projects[i.project_id], i, runs, a, request);
+      } else if (!limited) start(projects[i.project_id], i, runs, a, agents, request);
     } else if (step === 'stuck') {
       comment(i.identifier, `Bridge: ${r.n} runs of ${name} in a row ended without closing the issue, a hand-off, a blocker or a question. Log: ${DIR}/logs/${i.identifier}.log`);
       relabel(i.identifier, 'add', CFG.humanLabel); i.labels.push(CFG.humanLabel);
       log(null, 'stuck', i.identifier, `after ${r.n} runs`);
-    } else if (step === 'start' && !limited) start(projects[i.project_id], i, runs, a);
+    } else if (step === 'start' && !limited) start(projects[i.project_id], i, runs, a, agents);
   }
 
   // Wave: whenever fewer than cfg.maxWave issues are in work, the orchestrator fills the free slots from the startable
@@ -1098,7 +1119,7 @@ function tick() {
     const consult = consulting(i, runs[key]), agent = consult ? holder(i, runs[key]) : pickedAgent;
     t('issue', 'update', key, '--status=active', `--set=agent=${agent}`); i.status = 'in_progress'; i.agent = agent;
     log(null, 'assign', key, p.repo, '->', agent, `footprint=${i.footprint.join(',')}`);
-    if (!consult) start(p, i, runs, agents.find((a) => a.name === agent));
+    if (!consult) start(p, i, runs, agents.find((a) => a.name === agent), agents);
     held.push(i);
   }
   log(null, 'wave', wave.length ? wave.map((w) => w.key).join(',') : `nothing to start (${reason(out)})`, `of ${waiting.map((i) => i.identifier)}`);
@@ -1127,6 +1148,7 @@ function agentBin() {
   mkdirSync(`${DIR}/bin`, { recursive: true });
   writeFileSync(`${DIR}/bin/lific.cjs`, lificWrapper(process.execPath, CFG.lific.bin)); chmodSync(`${DIR}/bin/lific.cjs`, 0o755);
   rmSync(`${DIR}/bin/lific`, { force: true }); symlinkSync('lific.cjs', `${DIR}/bin/lific`);
+  writeFileSync(`${DIR}/bin/baton-check`, `#!/bin/sh\nexec ${shellArg(process.execPath)} ${shellArg(`${ROOT}/scripts/check-log.mjs`)} "$@"\n`, { mode: 0o755 });
   writeFileSync(`${DIR}/bin/baton-inbox.cjs`, inboxHook(process.execPath)); chmodSync(`${DIR}/bin/baton-inbox.cjs`, 0o755);
   // Open /hooks under the same session flags as a worker so Codex can remember trust for just these handlers.
   writeFileSync(`${DIR}/bin/review-codex-hooks`, `#!/bin/sh\nexec codex ${HOOKS.codex.map(shellArg).join(' ')} "$@"\n`, { mode: 0o755 });

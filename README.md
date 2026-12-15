@@ -74,7 +74,7 @@ project turns on the land queue (`land`, below): then baton merges, gates and pu
   circular blockers, and verifies the combined candidate through the project's required gate. The project's handoff,
   land queue and human review rules still apply; related issues close only when their fixes land. Independent and
   cross-project dependencies remain in place. This is worker guidance; scheduling and merge rules do not change.
-- **Consultations** let `worker` or `worker-heavy` ask the stronger `advisor` profile one consequential technical question. The worker
+- **Consultations** let `worker`, `worker-focused` or `worker-heavy` ask the `advisor` profile one consequential technical question. The worker
   posts a brief with the decision, constraints, options, evidence and relevant paths, then sets `advisor-request`
   to the brief's Lific comment ID and ends its turn. Baton gives the advisor that brief in a separate session in the same
   worktree. The advisor checks relevant code and posts a recommendation. Baton clears the request and resumes the
@@ -98,7 +98,7 @@ project turns on the land queue (`land`, below): then baton merges, gates and pu
    (`lific user create --bot`, `lific member add --all … --role maintainer`, `lific key create`): one for baton, one for the agents.
 2. `.env` (gitignored): `LIFIC_API_KEY=` baton's key, `AGENT_LIFIC_API_KEY=` the agents' key, `AGENT_GH_TOKEN=` the
    GitHub token agents push with. Every `AGENT_X` reaches the agent processes as `X`; baton itself uses the machine's `gh` login.
-   An agent's `PATH` starts with baton's `lific` wrapper (the HTTP backend, comments marked with the run) and its worktree's `node_modules/.bin`;
+   An agent's `PATH` starts with baton's `lific` wrapper (the HTTP backend, comments marked with the run), `baton-check` and its worktree's `node_modules/.bin`;
    its env has `BATON_ISSUE` (its issue key) and `BATON_RUN`.
 3. Write `config.json` (gitignored):
    ```json
@@ -250,21 +250,28 @@ To mix providers, set `"provider": "codex"`, `"provider": "agy"`, or `"provider"
 copy `agents/worker.json` to `local/agents/worker.json` and add `"provider": "agy"` to run that worker with Antigravity CLI.
 The orchestrator's provider handles both wave selection and footprint estimation. Local profiles can specify `model`
 as a model name for the selected provider, or as an object keyed by provider. Check any local profiles with a fixed
-model name when switching providers. Set `codexEffort` or `agyEffort` in each agent's JSON profile to choose its reasoning effort
+model name when switching providers. Set `claudeEffort`, `codexEffort` or `agyEffort` in each agent's JSON profile to choose its reasoning effort
 (for `agy`, use `agyEffort` only with a base model slug — `agy` rejects `--effort` alongside an effort-suffixed slug such as `gemini-4-neon-high`).
-The bundled Claude worker and advisor use `claude-opus-5-5`.
-With Codex, `worker` uses `gpt-6.1-terra` at `medium` effort for routine work, and `worker-heavy` uses `gpt-6.2-sol`
-at `medium` effort for complex implementation. The orchestrator uses `gpt-6.2-sol` at `medium` effort and chooses
-between these profiles using the project rules and issue scope. The advisor uses `gpt-6.3-astra` at `high` effort.
-These runs use Standard speed. Each worker sets its own model and effort as the default for its Codex subagents.
-Custom Codex agent definitions can override those defaults, so use the corresponding worker settings for any custom agents
-that participate in this routing. `worker-heavy` is a `variants` entry in `agents/worker.json` and inherits the worker's
-instructions and provider by default. A variant can set its own `provider` and can use a fixed model or a model map keyed by
-provider. The bundled variant has a Codex model. To configure `worker-heavy` for another provider, customize the variant in
-a local `worker` profile or add a complete `worker-heavy` profile in your local agents directory.
 
-The bundled `agy` worker and orchestrator use `gemini-4-neon-medium`, and the advisor uses
-`gemini-4-neon-high`. Override the advisor's model or provider with `local/agents/advisor.json`.
+| Profile | Claude Code | Codex | Antigravity CLI |
+| --- | --- | --- | --- |
+| `worker` | Sonnet 5.5 Medium | GPT-6.1 Terra Medium | Gemini 4 Hydrogen Medium |
+| `worker-focused` | Sonnet 5.5 High | GPT-6.1 Terra High | Gemini 4 Neon Medium |
+| `worker-heavy` | Opus 5.5 Medium | GPT-6.2 Sol Medium | Gemini 4 Neon High |
+| `orchestrator` | Sonnet 5.5 | GPT-6.2 Sol Medium | Gemini 4 Neon Medium |
+| `advisor` | Opus 5.5 High | GPT-6.3 Astra High | Gemini 4 Neon High |
+
+Use `worker` for routine changes, `worker-focused` for involved work with a known subsystem and a focused check, and
+`worker-heavy` for difficult cross-subsystem or cross-platform diagnosis and risky implementation. The orchestrator follows
+project rules and is guided to keep a parked worker's assignment. A worker that gets stuck after a focused attempt can hand
+its issue to the available `worker-heavy` profile when the project rules allow it. It records the evidence and next step on
+the issue so the new session can continue in the same worktree, including when the profiles use different providers.
+
+Both worker variants inherit the base worker's instructions and provider. Customize a variant in a local `worker` profile
+or add a full profile under `local/agents/`. For instance, set a variant's `provider` to route heavy work to another CLI,
+or override models that your account does not offer. The bundled Claude profiles use Claude Code 2.1.284 or later.
+Codex runs use Standard speed. Each worker sets its own model and effort as the default for its Codex subagents, and
+custom Codex agent definitions can override those defaults.
 
 Claude workers use `agent.cmd` and Claude's session and hook flags. Codex workers use `codex exec --approve-for-me --trust --json`
 in the issue worktree. On new and resumed runs, `--trust` saves project trust and enables its `.codex/config.toml`
@@ -290,6 +297,21 @@ Use a CLI that supports the flags above and a worker permission policy that allo
 and access to the Lific server. For scheduling calls baton uses `codex` from PATH in a temporary directory with
 `--ephemeral --sandbox read-only --ignore-user-config` (or `agy` with `--input-format text --output-format text --disable-slash-commands --print-timeout 120s` and strict tool-denying `--settings`). Both send the prompt on stdin and read the final answer on stdout.
 Nothing project-specific lives in this repo: `config.json`, `.env` and `local/` are gitignored.
+
+## Keeping worker context focused
+
+Use `baton-check timeout 1200 npm test` for a noisy check. The wrapper saves both output streams in a private log under
+the OS temporary directory, prints the path and a bounded excerpt, and returns the check's exit status. It works with
+any command and arguments. Put `timeout` inside `baton-check` so the wrapper can report the timed-out check's exit
+status and output. Use `rg -n -m 8 -M 320 --max-columns-preview 'pattern' <log>` and focused line ranges to inspect failures. Project checks and
+their pass criteria still apply.
+
+Baton gives all workers the same guidance on focused source reads, bounded log output, paged comments and short checkpoints.
+The bundled workers request a 200,000-token auto-compaction window in Claude Code. In Codex, the thresholds are
+160,000 tokens for `worker`, 200,000 for `worker-focused`, and 240,000 for `worker-heavy`.
+Antigravity uses its built-in automatic compaction. On Codex, `codexToolOutputTokens` also caps stored tool output at 4,000
+tokens per result. Set `compactTokens` to a number or a map keyed by provider in a local profile to adjust the supported
+CLI limits. Omit it to use CLI defaults. Existing `codexCompactTokens` settings still work for Codex.
 
 ## Measuring Codex usage
 

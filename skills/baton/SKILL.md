@@ -65,11 +65,15 @@ fighting the scheduler.
   found after landing (the milestone) is a new issue.
 - An issue that asks for a review is done when the review comes back clean: its findings are fixed in the same issue
   and the review is run again, not filed as new issues. Write "read-only" in the issue if you want only the report.
-- A `worker` or `worker-heavy` can request a focused `advisor` consultation for a consequential decision within the agreed task. Post
+- A `worker`, `worker-focused` or `worker-heavy` can request a focused `advisor` consultation for a consequential decision within the agreed task. Post
   one question with the options, constraints, evidence and relevant files using `lific comment add <KEY> --json --content=...`.
   Set `lific issue update <KEY> --set advisor-request=<COMMENT-ID>` using the new comment's ID, then end the turn.
   The advisor uses the brief and relevant code in the same worktree, posts a recommendation with the marker from its
   run prompt, and ends its turn. Baton clears the request and resumes the worker, which implements and delivers the issue.
+- A `worker` or `worker-focused` can hand the issue to `worker-heavy` when the run prompt offers that profile, the project rules allow it,
+  and a focused attempt leaves difficult diagnosis or implementation blocked. Leave a short Lific comment with the worktree
+  state, evidence, last verification command and result, log path and next step. Set `agent=worker-heavy` on the same
+  issue and end the turn. The new worker starts a new session in the existing worktree.
 
 ## How an issue becomes ready
 
@@ -113,9 +117,18 @@ Label names and the wave size are configurable in baton's `config.json`; the nam
 Comment on the issue with `lific comment add <KEY> --content=...`. Baton queues new comments for the running
 worker. In Claude Code, in Codex with baton's hooks trusted, and in Antigravity CLI (`agy`) with baton's inbox plugin installed, the main agent sees the comment after a tool call, before the next model call,
 or when it tries to finish its turn. If you see `New comment on <KEY> while you work`, read it before continuing.
-Read comments made between runs at the start of the next run. Codex and `agy` workers should also check
-`lific comment list <KEY>` before handing off or closing the issue. Your own comments get a hidden
+Read comments made between runs at the start of the next run with `lific comment list <KEY> --limit 10`, paging with
+`--offset` when needed to recover earlier instructions or decisions. Codex and `agy` workers should also check for new
+comments before handing off or closing the issue. Your own comments get a hidden
 `<!-- baton <KEY> run <n> -->` line from the `lific` wrapper; leave it be, you need not add it yourself.
+
+## Keeping worker context focused
+
+Run noisy checks with `baton-check timeout 1200 npm test` or the project's equivalent. The wrapper prints the log path,
+exit status and a short excerpt. Read targeted matches and surrounding lines from the saved log. Start source inspection
+from the footprint and named symbols, using small line ranges and path-scoped diffs. For long work, write a short scratch
+note with the objective, changed files, verification results and log paths, and the next step. Refer to it after compaction
+and include the essential evidence in a hand-off comment.
 
 ## Working with it
 
