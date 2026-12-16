@@ -6,6 +6,7 @@ import { list, overlaps, meta, whyNot, clashes, landDefer, notifyStep, repoMap, 
 import { advisorRequest, agentProfiles, consulting, consultation, issueAgent, runPrompt, runSession } from './baton.mjs';
 import { codexUsage, jsonLines, usageSummary, weeklyQuota } from './usage.mjs';
 import { checkPreview } from './scripts/check-log.mjs';
+import { checkpointText } from './scripts/worker-context.mjs';
 
 const issue = (key, props = {}, labels = [], project_id = 'app') => meta({ identifier: key, project_id, labels, status: 'todo',
   properties: { ...(props.fp == null ? {} : { footprint: props.fp }), ...(props.agent ? { agent: props.agent } : {}) }, blocked_by: props.bb });
@@ -102,6 +103,50 @@ test('worker commands isolate provider flags and resume the specific thread', ()
   assert.ok(!codexOneShot('example').includes('--trust'));
   assert.deepEqual(codexOneShot('example').slice(-3), ['--model', 'example', '-']);
   assert.ok(!codexOneShot().includes('--model'));
+});
+
+test('each worker CLI gets the issue checkpoint directory on both a new run and a resume', () => {
+  const dir = '/tmp/local context/issue-OS-1';
+  for (const provider of ['codex', 'claude', 'agy']) for (const first of [true, false]) {
+    const argv = runCommand({ name: 'worker', provider }, 'saved-session', first, hooks, 'prompt', {}, dir);
+    const flag = argv.indexOf('--add-dir');
+    assert.ok(flag > 0);
+    assert.equal(argv[flag + 1], dir);
+    if (!first) assert.ok(flag < argv.indexOf('saved-session'));
+  }
+});
+
+test('checkpoint formatting bounds the note in UTF-8 bytes', () => {
+  assert.equal(checkpointText('  Found path-to-renderer.\n\n'), 'Found path-to-renderer.\n');
+  assert.throws(() => checkpointText('  \n'), /Write a checkpoint/);
+  assert.equal(Buffer.byteLength(checkpointText('a'.repeat(5999))), 6000);
+  assert.throws(() => checkpointText('я'.repeat(3000)), /6000 bytes/);
+});
+
+test('baton-context preserves an issue checkpoint across processes and rejects oversized updates', async (t) => {
+  const { mkdtempSync, readdirSync, rmSync, statSync, symlinkSync, writeFileSync } = await import('node:fs');
+  const { tmpdir } = await import('node:os'), { spawnSync } = await import('node:child_process');
+  const dir = mkdtempSync(`${tmpdir()}/baton context `), file = `${dir}/checkpoint.md`;
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const context = (action, input, path = file) => spawnSync(process.execPath, ['scripts/worker-context.mjs', action], {
+    input, encoding: 'utf8', env: { ...process.env, BATON_CONTEXT_FILE: path },
+  });
+  assert.equal(context('show').stdout, '');
+  const saved = context('save', 'Checked parser.check.\nNext: run the focused fixture.');
+  assert.equal(saved.status, 0, saved.stderr);
+  assert.equal(statSync(file).mode & 0o777, 0o600);
+  assert.equal(context('show').stdout, 'Checked parser.check.\nNext: run the focused fixture.\n');
+  assert.equal(context('show', undefined, `${dir}/other.md`).stdout, '');
+  assert.equal(context('save', 'x'.repeat(7000)).status, 1);
+  assert.match(context('show').stdout, /^Checked parser.check/);
+  assert.equal(context('save', 'Next: recheck the schema.').status, 0);
+  assert.deepEqual(readdirSync(dir), ['checkpoint.md']);
+  assert.equal(context('show').stdout, 'Next: recheck the schema.\n');
+  writeFileSync(`${dir}/unrelated`, 'unrelated data');
+  symlinkSync('unrelated', `${dir}/link.md`);
+  const symlink = context('show', undefined, `${dir}/link.md`);
+  assert.equal(symlink.status, 1);
+  assert.equal(symlink.stdout, '');
 });
 
 test('Codex worker trust respects explicit flags in a custom command prefix', () => {
@@ -725,9 +770,12 @@ test('worker prompts limit context and offer a one-way hand-off even across prov
   for (const provider of ['codex', 'claude', 'agy']) {
     const focused = { name: 'worker-focused', provider, instructions: 'Work.' };
     for (const first of [true, false]) {
-      const result = runPrompt(focused, {}, i, first, undefined, undefined, [focused, heavy]);
+      const result = runPrompt(focused, {}, i, first, undefined, undefined, [focused, heavy], 'The renderer probe already passed.\n');
       assert.match(result, /baton-check timeout 1200 npm test/);
-      assert.match(result, /scratch note/);
+      assert.match(result, /baton-context save.*Markdown on stdin/);
+      assert.match(result, /After context compaction, use `baton-context show`/);
+      assert.match(result, /Worker checkpoint.*\nThe renderer probe already passed/);
+      assert.match(result, /Use the project's code lookup rules/);
       assert.match(result, escalation);
     }
     assert.match(runPrompt(focused, {}, i, false), /lific comment list OS-1 --limit 10.*--offset/);
@@ -751,10 +799,11 @@ test('advisor: pass the exact request and accept a matching answer only from the
   assert.deepEqual(consultation(i, r, [...others, answer, request], 'bot'), { request, answer });
   assert.equal(consultation(i, r, [{ ...request, author: 'human' }], 'bot').request, undefined);
   const project = { repo: 'project', base: 'main' };
-  const prompt = runPrompt({ name: 'advisor', instructions: 'Consult.' }, project, i, true, request);
+  const prompt = runPrompt({ name: 'advisor', instructions: 'Consult.' }, project, i, true, request, undefined, [], 'An unrelated checkpoint');
   assert.match(prompt, /Lific comment 42.*How should we migrate\?/s);
   assert.match(prompt, /<!-- baton advisor: 42 -->/);
   assert.doesNotMatch(prompt, /footprint policy/);
+  assert.doesNotMatch(prompt, /An unrelated checkpoint/);
   const resume = runPrompt({ name: 'worker' }, project, i, false, undefined, 42);
   assert.match(resume, /Continue issue OS-1/);
   assert.match(resume, /advisor-request=<COMMENT-ID>/);

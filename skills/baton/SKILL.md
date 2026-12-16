@@ -125,10 +125,15 @@ comments before handing off or closing the issue. Your own comments get a hidden
 ## Keeping worker context focused
 
 Run noisy checks with `baton-check timeout 1200 npm test` or the project's equivalent. The wrapper prints the log path,
-exit status and a short excerpt. Read targeted matches and surrounding lines from the saved log. Start source inspection
-from the footprint and named symbols, using small line ranges and path-scoped diffs. For long work, write a short scratch
-note with the objective, changed files, verification results and log paths, and the next step. Refer to it after compaction
-and include the essential evidence in a hand-off comment.
+exit status and a short excerpt. Read targeted matches and surrounding lines from the saved log. Follow the project's
+code lookup rules. Start from the footprint and named symbols, group known lookups, and read adjacent relevant ranges
+together where the project allows it. For a landing failure, start with the stage named in the Bridge comment.
+
+For long work, use `baton-context save` with a short Markdown note on stdin after a phase of work and before a consultation
+or hand-off. Record the objective, findings with file and symbol references, changed files, verification and log paths,
+and the next step. Save replaces the note and accepts up to 6,000 bytes. After compaction, run `baton-context show`
+before exploring the same area again. Baton includes the note when a worker starts or resumes for the same issue.
+Include the essential evidence in the hand-off comment as well.
 
 ## Working with it
 

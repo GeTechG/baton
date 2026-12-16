@@ -98,7 +98,8 @@ project turns on the land queue (`land`, below): then baton merges, gates and pu
    (`lific user create --bot`, `lific member add --all … --role maintainer`, `lific key create`): one for baton, one for the agents.
 2. `.env` (gitignored): `LIFIC_API_KEY=` baton's key, `AGENT_LIFIC_API_KEY=` the agents' key, `AGENT_GH_TOKEN=` the
    GitHub token agents push with. Every `AGENT_X` reaches the agent processes as `X`; baton itself uses the machine's `gh` login.
-   An agent's `PATH` starts with baton's `lific` wrapper (the HTTP backend, comments marked with the run), `baton-check` and its worktree's `node_modules/.bin`;
+   An agent's `PATH` starts with baton's `lific` wrapper (the HTTP backend, comments marked with the run), `baton-check`,
+   `baton-context` and its worktree's `node_modules/.bin`.
    its env has `BATON_ISSUE` (its issue key) and `BATON_RUN`.
 3. Write `config.json` (gitignored):
    ```json
@@ -306,7 +307,20 @@ any command and arguments. Put `timeout` inside `baton-check` so the wrapper can
 status and output. Use `rg -n -m 8 -M 320 --max-columns-preview 'pattern' <log>` and focused line ranges to inspect failures. Project checks and
 their pass criteria still apply.
 
-Baton gives all workers the same guidance on focused source reads, bounded log output, paged comments and short checkpoints.
+Use the project's code navigation rules first. Group known lookups and read nearby relevant ranges in one tool call
+where those rules allow it. With Serena, use symbol locations or an outline to locate a group of methods, and use
+symbol lookups for exact bodies and references. Run focused checks during implementation and the project's required
+checks at hand-off. After a land-gate failure, start with the named stage and its saved output.
+
+For long work, replace the issue's checkpoint after a phase of investigation or implementation and before a consultation
+or hand-off. `baton-context save` takes Markdown on stdin, up to 6,000 bytes. Include the objective, findings with paths
+and symbols, failed approaches worth remembering, changed files, the last verification and its log path, and the next step.
+After context compaction, use `baton-context show` to recover those findings before searching again.
+
+Baton stores the checkpoint in `state/context/issue-<KEY>/checkpoint.md`, outside the source worktree. The worker CLI
+gets that issue directory as an additional workspace directory. Baton includes the saved note when starting or resuming
+a worker, including after a hand-off. Closure and the `fresh` label clear the checkpoint with the worktree.
+
 The bundled workers request a 200,000-token auto-compaction window in Claude Code. In Codex, the thresholds are
 160,000 tokens for `worker`, 200,000 for `worker-focused`, and 240,000 for `worker-heavy`.
 Antigravity uses its built-in automatic compaction. On Codex, `codexToolOutputTokens` also caps stored tool output at 4,000

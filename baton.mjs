@@ -23,6 +23,7 @@ import { appendFileSync, chmodSync, closeSync, existsSync, mkdirSync, mkdtempSyn
 import { homedir, tmpdir } from 'node:os';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { readCheckpoint } from './scripts/worker-context.mjs';
 import { appendUsage, codexUsage } from './usage.mjs';
 import { plain, say } from './watch.mjs';
 
@@ -217,22 +218,23 @@ export function inboxSettings(path) {
     }, null, 2),
   };
 }
-export function runCommand(a, session, first, hooks, prompt, cfg = {}) {
+export function runCommand(a, session, first, hooks, prompt, cfg = {}, contextDir) {
   const model = a.model ? ['--model', a.model] : [];
+  const context = contextDir ? ['--add-dir', contextDir] : [];
   if (a.provider === 'codex') {
     const cmd = cfg.codexCmd ?? ['codex', 'exec', '--approve-for-me'];
     const trust = cmd.includes('--trust') || cmd.includes('--ignore-user-config') ? [] : ['--trust'];
-    return [...cmd, ...trust, '--json', ...hooks.codex, ...model, ...codexReasoning(a.codexEffort), ...codexWorkerSettings(a),
+    return [...cmd, ...trust, '--json', ...hooks.codex, ...model, ...codexReasoning(a.codexEffort), ...codexWorkerSettings(a), ...context,
       ...(first ? [] : ['resume', session]), '--', prompt];
   }
   if (a.provider === 'agy') {
     const cmd = cfg.agyCmd ?? ['agy', '--dangerously-skip-permissions'];
-    return [...cmd, '--output-format', 'stream-json', '--disable-slash-commands', ...model, ...effortFlag(a.agyEffort),
+    return [...cmd, '--output-format', 'stream-json', '--disable-slash-commands', ...model, ...effortFlag(a.agyEffort), ...context,
       ...(first ? [] : ['--conversation', session]), `--print=${prompt}`];
   }
   const compact = compactTokens(a);
   return [...(cfg.cmd ?? ['claude', '-p', '--output-format', 'stream-json', '--verbose', '--permission-mode', 'auto']),
-    ...model, ...effortFlag(a.claudeEffort), ...(compact ? ['--autocompact', String(compact)] : []),
+    ...model, ...effortFlag(a.claudeEffort), ...(compact ? ['--autocompact', String(compact)] : []), ...context,
     first ? '--session-id' : '--resume', session, '--settings', hooks.claude, prompt];
 }
 const UUID = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
@@ -509,10 +511,14 @@ const consultPolicy = 'If a consequential technical decision within the current 
   'Baton returns you to this session after the consultation. Keep ownership of implementation and verification. Do not repeat a question already answered.';
 const contextPolicy = 'Use `baton-check <command> [args...]` for noisy builds and tests, e.g. `baton-check timeout 1200 npm test`. ' +
   'It saves stdout and stderr to a file, prints an excerpt, and returns the command exit status. On failure, search the saved log for the failing check or error with `rg -n -m 8 -M 320 --max-columns-preview`, then read a small line range around the match. Reuse that log for diagnosis. ' +
-  'Start code inspection from the footprint and named symbols. List matching files, then read relevant ranges and path-scoped diffs. ' +
-  'When delegation saves work, pass only the relevant paths and ask for concise findings with evidence. ' +
-  'For long work, keep a short scratch note with the objective, changed files, verification commands and results with log paths, and next step. Use that note after compaction or a hand-off.';
-export function runPrompt(a, p, i, first, request, consulted, agents = []) {
+  'During implementation, choose the smallest check that can verify the current change. Before hand-off, follow the project\'s required checks. If the landing gate returns the issue, start from the named failing stage and its saved output. ' +
+  'Use the project\'s code lookup rules. Start from the footprint and named symbols. Where permitted, find known names together, then read nearby needed ranges in one tool call. ' +
+  'If the project uses a symbol tool such as Serena, use its outline or location lookups for discovery, read adjacent located ranges together where the project allows it, and use symbol lookups for exact bodies and references. ' +
+  'When delegating an investigation, give each agent a distinct question and ask for conclusions with file and symbol references. Reuse those findings when you converge. ' +
+  'For long work, replace the issue checkpoint with `baton-context save` (Markdown on stdin) after each completed investigation or implementation phase, and before a consultation or hand-off. ' +
+  'Record the current objective, findings with paths and symbols, failed approaches worth remembering, changed files, last check with its log path, and next step. Keep the whole note under 6,000 bytes. ' +
+  'After context compaction, use `baton-context show` before exploring again. Use the recorded conclusions, and check the exact lines when a file changed or the next edit needs them.';
+export function runPrompt(a, p, i, first, request, consulted, agents = [], checkpoint = '') {
   const comments = `lific comment list ${i.identifier} --limit 10`;
   const prompt = first ? firstPrompt(a, p, i) : `Continue issue ${i.identifier}: check its labels and read new comments with \`${comments}\`. Page back with \`--offset\` when needed to reach the last comment you saw.`;
   if (a.name === 'advisor') return `${prompt}\n\nConsultation request (Lific comment ${request.id}):\n\n${request.content}\n\n` +
@@ -523,7 +529,9 @@ export function runPrompt(a, p, i, first, request, consulted, agents = []) {
   const escalation = canEscalate ? 'If a focused attempt leaves hard diagnosis or implementation blocked and the project allows this hand-off, ' +
     'leave a brief on the issue with the worktree state, evidence, last check and log path, and next step. Then use ' +
     `\`lific issue update ${i.identifier} --set agent=worker-heavy\` and stop. For a single decision you can implement yourself, use the advisor.` : '';
-  return [prompt, footprintPolicy(p), reportPolicy, contextPolicy, ...(isWorker(a.name) ? [consultPolicy] : []),
+  return [prompt, footprintPolicy(p), reportPolicy, contextPolicy,
+    ...(checkpoint.trim() ? [`Worker checkpoint (working notes, verify against the current issue and files):\n${checkpoint.trimEnd()}`] : []),
+    ...(isWorker(a.name) ? [consultPolicy] : []),
     ...[delegation, escalation].filter(Boolean),
     ...(consulted ? [`Read the advice marked \`${adviceMark(consulted)}\` or the Bridge comment about this request in Lific, then continue your work.`] : []),
   ].join('\n\n');
@@ -675,7 +683,9 @@ function forget(p, key, runs) {
     try_(() => git('worktree', 'remove', '--force', wt)); rmSync(wt, { recursive: true, force: true });
     if (b) try_(() => (git('fetch', '-q', 'origin', p.base), git('merge-base', '--is-ancestor', b, `origin/${p.base}`), git('branch', '-q', '-D', b)));
   }
-  rmSync(inbox(key), { force: true }); delete runs[key]; saveRuns(runs);
+  rmSync(inbox(key), { force: true });
+  rmSync(issueContext(key), { recursive: true, force: true });
+  delete runs[key]; saveRuns(runs);
   return killed ? ['killed', killed] : [];
 }
 // The Claude Code transcript of the run's session, if that session ever started (a run that died before it has nothing to resume).
@@ -705,7 +715,11 @@ function start(p, i, runs, a, agents, request) {
   if (workerSession) r.workerSession = workerSession; else delete r.workerSession;
   if (request) r.advisorRequest = request.id; else delete r.advisorRequest;
   if (!(r.wt ??= worktree(p, i.identifier))) { delete runs[i.identifier]; i.labels.push(CFG.humanLabel); return; } // parked on the next tick
-  const prompt = runPrompt(a, p, i, first, request, consulted, agents);
+  const contextDir = a.name === 'advisor' ? undefined : issueContext(i.identifier);
+  const contextFile = contextDir ? `${contextDir}/checkpoint.md` : undefined;
+  if (contextDir) mkdirSync(contextDir, { recursive: true, mode: 0o700 });
+  const checkpoint = contextFile ? try_(() => readCheckpoint(contextFile)) ?? '' : '';
+  const prompt = runPrompt(a, p, i, first, request, consulted, agents, checkpoint);
   mkdirSync(`${DIR}/logs`, { recursive: true });
   // A new run checks existing comments itself; the inbox is for what comes while it runs (listen()).
   const last = try_(() => tj('comment', 'list', i.identifier, '--limit', '1')); // null: this run hears nothing new
@@ -715,10 +729,10 @@ function start(p, i, runs, a, agents, request) {
   r.from = statSync(logFile).size; // where this run's part of the log starts (limitedUntil)
   if (a.provider === 'codex') r.usage = usageCall(a.name, a.model, a.codexEffort); else delete r.usage;
   const guidance = a.provider !== 'claude' && a.name !== 'advisor' ? `\nCheck for new comments with lific comment list ${i.identifier} --limit 10 before handing off or closing. Page back if needed.` : '';
-  const [bin, ...args] = runCommand(a, r.session, first, HOOKS, prompt + guidance, CFG.agent);
+  const [bin, ...args] = runCommand(a, r.session, first, HOOKS, prompt + guidance, CFG.agent, contextDir);
   const child = spawn(bin, args, { cwd: r.wt, detached: true, stdio: ['ignore', out, out],
     env: agentEnv(process.env, { LIFIC_URL: CFG.lific.url, PATH: agentPath(`${DIR}/bin`, r.wt, process.env.PATH), BATON_INBOX: inbox(i.identifier),
-      BATON_ISSUE: i.identifier, BATON_RUN: runMark(i.identifier, (r.total ?? 0) + 1) }) });
+      BATON_ISSUE: i.identifier, BATON_RUN: runMark(i.identifier, (r.total ?? 0) + 1), BATON_CONTEXT_FILE: contextFile }) });
   closeSync(out);
   child.on('error', (e) => log(null, 'run failed', i.identifier, e.message));
   if (CFG.herdr) try { watchTab(i.identifier, r); } catch (e) { log('herdr', 'herdr tab failed', e.message.split('\n')[0]); }
@@ -749,6 +763,7 @@ function forward(runs) {
 // Comments people add while an agent runs go to its inbox (state/inbox/<KEY>); the run's hook (inboxHook) hands them to
 // the model after its next tool call, or keeps it from ending its turn before it has read them.
 const inbox = (key) => `${DIR}/inbox/${key}`;
+const issueContext = (key) => `${DIR}/context/issue-${encodeURIComponent(key)}`;
 function listen(runs) {
   for (const [key, r] of Object.entries(runs).filter(([, x]) => x.heard != null && alive(x))) {
     const cs = try_(() => tj('comment', 'list', key, '--limit', '50'));
@@ -1149,6 +1164,7 @@ function agentBin() {
   writeFileSync(`${DIR}/bin/lific.cjs`, lificWrapper(process.execPath, CFG.lific.bin)); chmodSync(`${DIR}/bin/lific.cjs`, 0o755);
   rmSync(`${DIR}/bin/lific`, { force: true }); symlinkSync('lific.cjs', `${DIR}/bin/lific`);
   writeFileSync(`${DIR}/bin/baton-check`, `#!/bin/sh\nexec ${shellArg(process.execPath)} ${shellArg(`${ROOT}/scripts/check-log.mjs`)} "$@"\n`, { mode: 0o755 });
+  writeFileSync(`${DIR}/bin/baton-context`, `#!/bin/sh\nexec ${shellArg(process.execPath)} ${shellArg(`${ROOT}/scripts/worker-context.mjs`)} "$@"\n`, { mode: 0o755 });
   writeFileSync(`${DIR}/bin/baton-inbox.cjs`, inboxHook(process.execPath)); chmodSync(`${DIR}/bin/baton-inbox.cjs`, 0o755);
   // Open /hooks under the same session flags as a worker so Codex can remember trust for just these handlers.
   writeFileSync(`${DIR}/bin/review-codex-hooks`, `#!/bin/sh\nexec codex ${HOOKS.codex.map(shellArg).join(' ')} "$@"\n`, { mode: 0o755 });
