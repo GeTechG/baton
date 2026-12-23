@@ -1,6 +1,6 @@
 {
   "name": "advisor",
-  "model": { "claude": "claude-opus-5-5", "codex": "gpt-6.3-astra", "agy": "gemini-4-neon-high" },
+  "model": { "claude": "claude-opus-5-5", "codex": "gpt-6.3-astra", "agy": "gemini-4-neon-xhigh" },
   "codexEffort": "high",
   "claudeEffort": "high",
   "description": "On-demand technical advisor for one consequential question from the worker",
