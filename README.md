@@ -6,6 +6,10 @@ the coding agent for it in a git worktree of your own checkout. It does not say 
 merging and who sets `done` come from the agents' instructions (`agents/*.json`) and the repo's own `AGENTS.md`, unless a
 project turns on the land queue (`land`, below): then baton merges, gates and pushes what the agents hand over.
 
+Write project and agent instructions in English. New Lific issue titles and descriptions are written in Russian,
+including follow-up issues, defect reports and issues filed by the milestone. Preserve commands, paths, identifiers,
+stage names and quoted output as written.
+
 - **Waves:** humans file issues as `todo`. Up to `maxWave` (default 5) issues are in work (`active`) at once; while
   fewer are, baton asks the orchestrator to fill the free slots: one model call that sees the first `maxWave` (in the
   board's manual order: higher = first) not yet started `todo` issues and every parked one that pass the hard gates
@@ -137,8 +141,8 @@ add new reproduction steps or test cases to the matching issue. For a new defect
 
 ```sh
 lific issue report --project APP --signature snap-configure-closes-without-dialog \
-  --title 'Configure snap closes without opening the dialog' \
-  --description 'Open Snap, choose Configure snap, and press Enter. The menu closes and the dialog stays hidden.' \
+  --title 'Диалог настройки привязки не открывается' \
+  --description 'Откройте Snap, выберите Configure snap и нажмите Enter. Меню закрывается, а диалог не появляется.' \
   --footprint editor/src/ --json
 ```
 

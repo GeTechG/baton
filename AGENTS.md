@@ -11,6 +11,8 @@ baton is the scheduler that may have started you on this very issue (see `skills
   decisions live in pure functions that `baton.test.mjs` covers, a comment only where the reason is not obvious.
 - Nothing instance-specific goes into the repo (ids, repo names, tokens, paths under `local/`): `config.json`, `.env`,
   `local/` and `state/` are gitignored.
+- Write project and agent instructions in English. Write new Lific issue titles and descriptions in Russian, preserving
+  code, commands, paths, identifiers and quoted output as written.
 - New behaviour = a pure function + a test for it; update `README.md` (and `skills/baton/SKILL.md` if the rules for
   agents change) in the same change.
 - There is no CI: `npm test` green is the gate. Run it before every push and say so in the PR. What tests cannot cover

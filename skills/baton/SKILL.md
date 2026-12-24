@@ -30,6 +30,8 @@ fighting the scheduler.
 
 ## Rules
 
+- Write project and agent instructions in English. Write new Lific issue titles and descriptions in Russian, including
+  follow-up issues and defect reports. Preserve commands, identifiers, paths and quoted output as written.
 - **Never set an issue `active` yourself.** File it as `todo`; baton starts it when it is ready. Handing on an issue you
   hold is fine: it stays in flight under its new agent.
 - Keep the footprint accurate for the agreed task. Paths at or under the project's `sharedPaths` need no entry.

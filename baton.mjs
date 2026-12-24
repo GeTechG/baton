@@ -402,7 +402,7 @@ function reportIssue(bin, args) {
     return listed;
   });
   const found = matchingReport(issues, signature), source = process.env.BATON_ISSUE;
-  const details = source ? `Found while working on ${source}.\n\n${description}` : description;
+  const details = source ? `Обнаружено при работе над задачей ${source}.\n\n${description}` : description;
   if (found) tracker(...marked(['comment', 'add', found.identifier, `--content=${title}\n\n${details}`], process.env.BATON_RUN));
   const issue = found ?? tracker('issue', 'create', `--project=${project}`, '--status=todo', `--title=${title}`, `--description=${details}`,
     `--set=defect-signature=${signature}`, ...(footprint ? [`--set=footprint=${footprint}`] : []));
@@ -495,6 +495,8 @@ export const footprintPolicy = p => [
       'Use this protocol on resume in place of any earlier footprint approval instructions.',
   'This policy does not authorize expanding the task itself.',
 ].join(' ');
+const languagePolicy = 'Write project and agent instructions in English. Write every new Lific issue title and description in Russian, ' +
+  'including follow-ups and defect reports. Preserve code, commands, paths, identifiers and quoted output as written.';
 const reportPolicy = 'Before filing a defect, use `lific search --project <PREFIX> <failing check or symptom>` and inspect likely open matches. ' +
   'Add new reproduction or test evidence to a confirmed match. Otherwise use `lific issue report --project <PREFIX> --signature <failure-slug> ' +
   '--title <TITLE> --description <DETAILS> --footprint <PATHS>`. Choose the slug from the operation and exact observed failure, independent of the source issue and commit. ' +
@@ -520,7 +522,7 @@ const contextPolicy = 'Use `baton-check <command> [args...]` for noisy builds an
 export function runPrompt(a, p, i, first, request, consulted, agents = [], checkpoint = '') {
   const comments = `lific comment list ${i.identifier} --limit 10`;
   const prompt = first ? firstPrompt(a, p, i) : `Continue issue ${i.identifier}: check its labels and read new comments with \`${comments}\`. Page back with \`--offset\` when needed to reach the last comment you saw.`;
-  if (a.name === 'advisor') return `${prompt}\n\nConsultation request (Lific comment ${request.id}):\n\n${request.content}\n\n` +
+  if (a.name === 'advisor') return `${prompt}\n\n${languagePolicy}\n\nConsultation request (Lific comment ${request.id}):\n\n${request.content}\n\n` +
     `Post your recommendation on this issue with a separate line \`${adviceMark(request.id)}\`, then end your turn.`;
   const delegation = isWorker(a.name) && a.provider === 'codex'
     ? 'For any Codex subagents, use the configured default model and reasoning effort.' : '';
@@ -528,7 +530,7 @@ export function runPrompt(a, p, i, first, request, consulted, agents = [], check
   const escalation = canEscalate ? 'If a focused attempt leaves hard diagnosis or implementation blocked and the project allows this hand-off, ' +
     'leave a brief on the issue with the worktree state, evidence, last check and log path, and next step. Then use ' +
     `\`lific issue update ${i.identifier} --set agent=worker-heavy\` and stop. For a single decision you can implement yourself, use the advisor.` : '';
-  return [prompt, footprintPolicy(p), reportPolicy, contextPolicy,
+  return [prompt, languagePolicy, footprintPolicy(p), reportPolicy, contextPolicy,
     ...(checkpoint.trim() ? [`Worker checkpoint (working notes, verify against the current issue and files):\n${checkpoint.trimEnd()}`] : []),
     ...(isWorker(a.name) ? [consultPolicy] : []),
     ...[delegation, escalation].filter(Boolean),
@@ -569,12 +571,13 @@ export function excerpt(out, stage, max = 3000) {
 }
 // The todo issue for one red stage (stage = null: the milestone failed without naming one: a timeout, a setup error).
 export function fixIssue(p, sha, stage, c, text, logs) {
-  const m = p.milestone, at = `\`${m.cmd}\` failed on ${sha.slice(0, 10)} (origin/${p.base})`;
-  if (!stage) return { title: `Milestone gate failed on ${sha.slice(0, 10)} without a red stage`, description: `${at} and named no red stage.\n\nIts last output:\n\n\`\`\`\n${text}\n\`\`\`\n\nLog: ${logs.join(', ')}` };
-  return { title: `Milestone red: ${stage}${c ? ` since ${c.sha.slice(0, 10)}${c.key ? ` (${c.key})` : ''}` : ''}`,
-    description: `${at}${m.tag ? `; \`${m.tag}\` stays where it is until a milestone is green` : ''}.\n\n- stage: ${stage}\n` +
-      `- first bad commit: ${c ? `${c.sha} ${c.subject}` : 'not found by the bisect'}\n- issue of that commit: ${c?.key ?? '-'}\n\n` +
-      `Stage output:\n\n\`\`\`\n${text}\n\`\`\`\n\nLogs: ${logs.join(', ')}` };
+  const m = p.milestone, at = `Проверка \`${m.cmd}\` завершилась ошибкой на коммите ${sha.slice(0, 10)} (origin/${p.base}).`;
+  if (!stage) return { title: `Сбой проверки milestone на ${sha.slice(0, 10)} без указания этапа`,
+    description: `${at} Не удалось определить этап сбоя.\n\nПоследние строки вывода:\n\n\`\`\`\n${text}\n\`\`\`\n\nЖурнал: ${logs.join(', ')}` };
+  return { title: `Сбой проверки milestone на этапе «${stage}»${c ? ` начиная с ${c.sha.slice(0, 10)}${c.key ? ` (${c.key})` : ''}` : ''}`,
+    description: `${at}${m.tag ? ` Тег \`${m.tag}\` останется на прежнем коммите до успешной проверки milestone.` : ''}\n\n- Этап: ${stage}\n` +
+      `- Первый коммит со сбоем: ${c ? `${c.sha} ${c.subject}` : 'не найден при поиске через git bisect'}\n- Задача этого коммита: ${c?.key ?? '-'}\n\n` +
+      `Вывод этапа:\n\n\`\`\`\n${text}\n\`\`\`\n\nЖурналы: ${logs.join(', ')}` };
 }
 
 // p.land: the issues (of one project) ready to land, in board order: in review, labelled cfg.landLabel, not for a person,

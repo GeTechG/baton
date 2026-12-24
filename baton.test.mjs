@@ -777,6 +777,7 @@ test('worker prompts limit context and offer a one-way hand-off even across prov
     const focused = { name: 'worker-focused', provider, instructions: 'Work.' };
     for (const first of [true, false]) {
       const result = runPrompt(focused, {}, i, first, undefined, undefined, [focused, heavy], 'The renderer probe already passed.\n');
+      assert.match(result, /Write project and agent instructions in English\. Write every new Lific issue title and description in Russian/);
       assert.match(result, /baton-check timeout 1200 npm test/);
       assert.match(result, /baton-context save.*Markdown on stdin/);
       assert.match(result, /After context compaction, use `baton-context show`/);
@@ -1008,6 +1009,7 @@ test('simultaneous worker reports about one defect create one issue and attach t
   assert.equal(extra, undefined);
   assert.equal(created.properties['defect-signature'], 'snap-configure-closes-without-dialog');
   assert.equal(created.properties.footprint, 'src/menu.js, test/menu.js');
+  assert.match(created.description, /^Обнаружено при работе над задачей OS-2[12]\.\n\n/);
   const secondReport = created.description.includes('Press Enter.') ? ['OS-22', 'Click Configure snap.'] : ['OS-21', 'Press Enter.'];
   assert.equal(comment.issue, 'OS-1');
   assert.ok(comment.content.includes(secondReport[1]));
@@ -1178,12 +1180,14 @@ test('milestone red: stage labels, the bisect verdict, the stage output, the iss
   assert.equal(culprit('no first bad commit found', () => 'x'), null);
   const p = { base: 'main', milestone: { cmd: 'make milestone', tag: 'milestone-green' } };
   const f = fixIssue(p, '9'.repeat(40), 'build', { sha: '0123abcdef', subject: 'APP-12: x', key: 'APP-12' }, 'compile error: boom', ['m.log', 'b.log']);
-  assert.equal(f.title, 'Milestone red: build since 0123abcdef (APP-12)');
-  assert.match(f.description, /first bad commit: 0123abcdef APP-12: x\n- issue of that commit: APP-12/);
-  assert.match(f.description, /`milestone-green` stays/);
-  assert.match(f.description, /compile error: boom[\s\S]*Logs: m.log, b.log/);
-  assert.equal(fixIssue(p, '9'.repeat(40), 'lint', null, '', []).title, 'Milestone red: lint');
-  assert.match(fixIssue(p, '9'.repeat(40), null, null, 'timeout', ['m.log']).title, /without a red stage/);
+  assert.equal(f.title, 'Сбой проверки milestone на этапе «build» начиная с 0123abcdef (APP-12)');
+  assert.match(f.description, /Первый коммит со сбоем: 0123abcdef APP-12: x\n- Задача этого коммита: APP-12/);
+  assert.match(f.description, /Тег `milestone-green` останется/);
+  assert.match(f.description, /compile error: boom[\s\S]*Журналы: m.log, b.log/);
+  assert.equal(fixIssue(p, '9'.repeat(40), 'lint', null, '', []).title, 'Сбой проверки milestone на этапе «lint»');
+  const unknown = fixIssue(p, '9'.repeat(40), null, null, 'timeout', ['m.log']);
+  assert.match(unknown.title, /без указания этапа/);
+  assert.match(unknown.description, /Не удалось определить этап сбоя\.[\s\S]*timeout/);
 });
 
 test('land queue: in review with the land label, not for a person, board order, capped', () => {
