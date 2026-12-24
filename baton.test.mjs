@@ -220,7 +220,7 @@ test('Claude and Antigravity resolve all worker tiers with their own CLI options
   }
   const agy = team(agentProfiles([worker, advisor], 'agy'));
   assert.deepEqual(agy.agents.map((a) => [a.name, a.model]), [
-    ['worker', 'gemini-4-helium-medium'], ['worker-focused', 'gemini-4-neon-medium'], ['worker-heavy', 'gemini-4-neon-high'],
+    ['worker', 'gemini-helium-medium'], ['worker-focused', 'gemini-4-neon-medium'], ['worker-heavy', 'gemini-4-neon-high'],
   ]);
   for (const a of agy.agents) for (const first of [true, false]) {
     const argv = runCommand(a, 'session', first, hooks, 'prompt');
