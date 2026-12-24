@@ -183,25 +183,36 @@ batch instead of once per issue, plus again after every rebase onto a base anoth
 never wait for it.
 ```json
 "land": { "cmd": "tools/check release --merge-gate", "max": 5, "timeoutSec": 3600, "holdSec": 300,
+          "mergePreflight": true, "preflight": "tools/check release --merge-gate --stage=\"size budgets\"",
           "failed": "^FAIL: (.+)$", "bisect": "tools/check release --merge-gate --stage=\"$BATON_STAGE\"" }
 ```
 An issue is ready to land when it is `in_review`, has the label `land` (`landLabel`; create it in the project), no
 `needs-human` and no blocker that is not `done` (a blocker in the queue lands first, the issue in the batch after it;
 `bridge.log`: `land <KEY> waits for <blockers>`), its `branch` property names a branch on origin, and the agent run that handed it over has ended (its `Stop` hooks, a review gate, may still commit; `bridge.log`: `land <KEY> waits for its run to end`); what has to happen before that (a review, human QA)
-is the repo's rules. While no batch of the project is in work, baton takes the ready issues; with `holdSec`, only once the oldest of
+is the repo's rules. With `mergePreflight`, baton checks waiting branches in board order while the queue is holding or
+another batch is running. It fetches to private refs on a queue change and every minute while issues wait. The check
+compares each branch with the current base and the ordered candidates, including the possible landing prefixes of a
+running batch. If a branch conflicts with the base and every candidate prefix, it goes back to its agent immediately.
+A conflict with only a candidate prefix is logged and rechecked when the batch is built. The actual batch always runs
+normal Git merges. This option requires `git merge-tree --write-tree --name-only`.
+
+While no batch of the project is in work, baton takes the ready issues; with `holdSec`, only once the oldest of
 them has waited that long (seconds, counted from when baton first saw it ready, a gate it waited out included) while
 another issue of the project is `active`, so a branch handed over a minute later shares the gate (none `active`, or
 `max` ready: no wait; `bridge.log` says `land <KEY> hold`). It takes them (board order, at most `max`,
 default 5), merges their branches one after another onto `origin/<base>` in a clean worktree `<worktrees>/_land`
 (`git merge --no-ff`, subject `Merge <branch> (<KEY>)`, so the milestone's bisect finds the issue) and runs `cmd` there,
-detached like the milestone, after the project's `setup`, under `timeout timeoutSec` (default 2400). The gate sees the
-batch as one change against `origin/<base>`. Green: baton pushes the merged commit to `<base>` (a plain push: if the base
+detached like the milestone, after the project's `setup`, under `timeout timeoutSec` (default 2400). An optional
+`preflight` command runs first on the same tree, under the same timeout. Use a short check that can reject a candidate.
+When it passes, the full `cmd` runs, including any stages it already selects. When the batch fails preflight, bisection
+uses the full command on any prefix that passes preflight. The gate sees the batch as one
+change against `origin/<base>`. Green: baton pushes the merged commit to `<base>` (a plain push: if the base
 has moved meanwhile, it is rejected and the batch is tried again from the start), sets each issue `done` with a comment,
 and deletes its branch on origin (`bridge.log`: `land <project> branch kept <branch>` if that fails). When such an issue's worktree is then cleaned up and holds commits past the branch tip that landed (made after the hand-off), baton does not drop them with it: the issue is `active` again with a `Bridge:` comment asking to push them and hand it over again (`bridge.log`: `land <KEY> reopened`). Red: the batch's prefixes (the base plus its first k branches) are bisected, each with
 the full `cmd`, so at most 1 + log2(n) gate runs. With `failed` and `bisect` set (as for the milestone), a red batch
 whose output names its red stages (`failed`: a regex, capture group 1 = a stage's label, one per line) is bisected on
-those stages only: each later prefix runs `bisect` once per red stage, `BATON_STAGE` set, and is green when every one
-exits 0 (`bridge.log`: `land <KEY> gate … stages <labels>`). The green prefix then lands without a full gate of its
+those stages: each later prefix runs `preflight` if set, then `bisect` once per red stage, `BATON_STAGE` set, and is
+green when every command exits 0 (`bridge.log`: `land <KEY> gate … stages <labels>`). The green prefix then lands without a full gate of its
 own: its other stages were green on the whole batch, and what that misses the milestone catches. A red batch that
 names no stage (a timeout, a failed `setup`) is bisected with the full `cmd`. The longest green prefix lands as above, the branch that turns it red goes
 back to its agent: the issue is `active` again (its footprint stays reserved; this may take the wave past `maxWave` for a while), loses the label, and gets a `Bridge:`
@@ -211,7 +222,7 @@ the batch's branches before it waits for the next batch instead (`bridge.log`: `
 are on the base, and if it still does not merge, it goes back to its agent, who rebases onto them. An issue waiting in
 the queue holds no agent and no slot, but keeps its footprint reserved until it lands. The milestone waits while a
 batch runs or an issue waits to land. Logs and state: `state/lands/`, `state/lands.json`; `bridge.log` has a
-`land <KEY> hold|gate|green|red|landed|back|next batch|push failed|reopened` line for each step.
+`land <KEY> hold|merge preflight|gate|green|red|landed|back|next batch|push failed|reopened` line for each step.
 
 `milestone` is the gate of the merged tree, for a repo whose per-issue gate leaves some stages to it. It waits until
 the `todo` and `active` queues are empty across all projects managed by baton. Any issue in either status holds the check,

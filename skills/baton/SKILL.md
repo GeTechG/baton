@@ -57,7 +57,8 @@ fighting the scheduler.
   baton merges every ready branch of the project in one batch (a branch whose issue has a blocker not yet `done` waits
   for it, so hand over even while one is open), runs the landing gate once and pushes; you need not
   rebase onto a base that moved. If the batch is red because of your branch, or it does not merge onto the base, the
-  issue comes back `active` with the gate's output in a `Bridge:` comment: fix it (a conflict: merge or rebase onto
+  issue comes back `active` with the check's output in a `Bridge:` comment, sometimes while another batch is still
+  running: fix it (a conflict: merge or rebase onto
   `origin/<base>` and resolve it) in the same issue, push, hand it over again. Hand over only after every review and
   check; a commit made after the hand-off (a review hook at the end of the turn) is pushed and handed over again. baton
   lands a branch only once the run that handed it over has ended, and reopens the issue if its worktree then holds

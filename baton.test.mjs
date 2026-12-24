@@ -3,6 +3,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { list, overlaps, meta, whyNot, clashes, landDefer, notifyStep, repoMap, freshStep, runStep, limitedUntil, agentEnv, agentPath, tail, holder, snapshot, refuse, stillRefused, again, fixes, offer, slots, offered, said, team, picks, reason, oneShot, profile, sameAgent, runCommand, codexThread, codexOneShot, agySession, agyOneShot, byBoard, footprintPolicy, requestedFootprint, firstPrompt, setup, reap, milestoneQueueEmpty, milestoneDue, landedWork, redStages, culprit, excerpt, fixIssue, landable, lateWork, landDue, probe, landStages, landCmd, bounced, news, inboxSettings, inboxHook, runMark, marked, lificWrapper, unseen, ownBranch, addTree } from './baton.mjs';
+import { landMergePreflight } from './baton.mjs';
 import { advisorRequest, agentProfiles, consulting, consultation, issueAgent, runPrompt, runSession } from './baton.mjs';
 import { codexUsage, jsonLines, usageSummary, weeklyQuota } from './usage.mjs';
 import { checkPreview } from './scripts/check-log.mjs';
@@ -1230,6 +1231,26 @@ test('land queue: a branch that conflicts only with the branches before it in th
   assert.equal(landDefer(false, 0), false); // first in the batch: the base is all it conflicts with
 });
 
+test('land merge preflight follows board order and distinguishes a base conflict from a conflict with earlier branches', () => {
+  const ready = ['A', 'B', 'C', 'D'].map((key) => ({ key, tip: key.toLowerCase() }));
+  const calls = [];
+  const merge = (head, tip) => {
+    const change = `${head}+${tip}`;
+    calls.push(change);
+    return ['base+a+b', 'base+a+c', 'base+c'].includes(change) ? { conflict: 'file.hx' } : { head: change };
+  };
+  assert.deepEqual(landMergePreflight('base', [], ready, merge), [{ key: 'B' }, { key: 'C', conflict: 'file.hx' }]);
+  assert.deepEqual(calls, ['base+a', 'base+a+b', 'base+b', 'base+a+c', 'base+c', 'base+a+d']);
+});
+
+test('land merge preflight waits if any possible prefix of the running batch could resolve a base conflict', () => {
+  const ready = [{ key: 'A', tip: 'a' }];
+  const merge = (head, tip) => head === 'first' ? { head: `${head}+${tip}` } : { conflict: 'file.hx' };
+  assert.deepEqual(landMergePreflight('base', ['first', 'whole'], ready, merge), [{ key: 'A' }]);
+  assert.deepEqual(landMergePreflight('base', ['whole'], ready, merge), [{ key: 'A', conflict: 'file.hx' }]);
+  assert.deepEqual(landMergePreflight('base', ['first'], [{ key: 'A' }], () => assert.fail('branch has no tip')), []);
+});
+
 test('land queue: the batch is gated once when green; when red, its prefixes are bisected to the branch that turns it red', () => {
   // Simulate a batch of n branches where branch `bad` (1-based, 0 = none) turns the gate red; count the gate runs.
   const settle = (n, bad) => {
@@ -1262,6 +1283,32 @@ test('land queue: a red batch is bisected on its red stages only, when bisect an
   assert.equal(execFileSync('sh', ['-c', landCmd(land, landStages(land, out))], { encoding: 'utf8' }), "[render — it's (web)]\n[b]\n");
   assert.throws(() => execFileSync('sh', ['-c', landCmd({ ...land, bisect: 'echo "$BATON_STAGE"; false' }, ['x', 'y'])], { stdio: 'pipe' }),
     (e) => e.stdout.toString() === 'x\n');
+});
+
+test('land preflight runs first and a preflight failure requires full validation of a green prefix', () => {
+  const land = {
+    preflight: 'echo preflight; if [ "$BUDGET" != green ]; then echo "FAIL: bytes"; exit 1; fi',
+    cmd: 'echo full; if [ "$RENDER" != green ]; then echo "FAIL: render"; exit 1; fi',
+    bisect: 'echo "$BATON_STAGE"', failed: '^FAIL: (.+)$',
+  };
+  const run = (budget, render, stages) => execFileSync('sh', ['-c', landCmd(land, stages)], {
+    encoding: 'utf8', env: { ...process.env, BUDGET: budget, RENDER: render },
+  });
+  assert.throws(() => run('red', 'green'), (e) => {
+    assert.match(e.stdout, /^baton: starting land preflight\npreflight\nFAIL: bytes\n$/);
+    assert.deepEqual(landStages(land, e.stdout), []);
+    assert.deepEqual(landStages({ ...land, preflight: undefined }, e.stdout), []);
+    return true;
+  });
+  assert.throws(() => run('green', 'red', []), (e) => {
+    assert.match(e.stdout, /\npreflight\nbaton: land preflight passed\nfull\nFAIL: render\n$/);
+    assert.deepEqual(landStages(land, e.stdout), ['render']);
+    return true;
+  });
+  assert.deepEqual(landStages(land, 'FAIL: render\n'), ['render']); // batch started before enabling the preflight
+  assert.match(run('green', 'green'), /\npreflight\nbaton: land preflight passed\nfull\n$/);
+  assert.match(run('green', 'red', ['render']), /\npreflight\nbaton: land preflight passed\nrender\n$/);
+  assert.throws(() => run('red', 'red', ['render']), (e) => /^baton: starting land preflight\npreflight\nFAIL: bytes\n$/.test(e.stdout));
 });
 
 test('land queue: a bounced issue is told why, how to hand it over again, and the gate output', () => {

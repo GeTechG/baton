@@ -592,6 +592,20 @@ export const lateWork = (landed, ahead, base, branch) => (!landed || !ahead ? nu
 // next batch (those branches will be on the base by then, or back with their agents) instead of going back to its agent,
 // who could not rebase onto branches that have not landed yet.
 export const landDefer = (alone, before) => before > 0 && alone;
+// A running batch may land any prefix. An early return is safe only if no possible prefix, including the ready branches before the issue, can take it.
+export function landMergePreflight(base, tips, ready, merge) {
+  const pending = [...new Set([base, ...tips])];
+  return ready.flatMap(({ key, tip }) => {
+    if (!tip) return [];
+    const candidates = pending.map((head) => merge(head, tip));
+    candidates.forEach(({ head }, n) => { if (head) pending[n] = head; });
+    if (candidates.every(({ conflict }) => conflict)) {
+      const { conflict } = merge(base, tip);
+      if (conflict) return [{ key, conflict }];
+    }
+    return candidates.some(({ conflict }) => conflict) ? [{ key }] : [];
+  });
+}
 // Start a batch now? `ready` issues wait, the oldest for `waited` seconds. While another issue of the project is in work
 // (`busy`), its branch may come within `hold` seconds and share the gate: wait, unless `max` are ready already.
 export const landDue = (ready, waited, busy, hold = 0, max = 5) => ready > 0 && (!busy || ready >= max || waited >= hold);
@@ -603,12 +617,19 @@ export function probe(s, ok) {
   const g = ok ? s.k : s.g, r = ok ? s.r : s.k;
   return { ...s, g, r, k: r - g > 1 ? Math.floor((g + r) / 2) : null };
 }
-// The command a land probe runs. With p.land.bisect and p.land.failed set, once the whole batch came out red on named
-// stages, a prefix is tried on those stages only: p.land.bisect once per stage, BATON_STAGE set. The green prefix then
-// lands without a full gate of its own: its other stages were green in the whole batch, and what that misses is the milestone's.
-export const landStages = (land, out) => (land.bisect ? redStages(out, land.failed) : []);
-export const landCmd = (land, stages = []) => (!stages.length || !land.bisect ? land.cmd
-  : stages.map((st) => `(BATON_STAGE='${st.replace(/'/g, "'\\''")}'; export BATON_STAGE\n${land.bisect}\n)`).join(' && '));
+// A red preflight has not run the remaining stages. Only a batch that reached the full gate may use stage-only probes.
+const LAND_PREFLIGHT_START = 'baton: starting land preflight', LAND_PREFLIGHT_PASS = 'baton: land preflight passed';
+function failedLandPreflight(out) {
+  const lines = out.split('\n');
+  return lines.includes(LAND_PREFLIGHT_START) && !lines.includes(LAND_PREFLIGHT_PASS);
+}
+export const landStages = (land, out) => land.bisect && !failedLandPreflight(out) ? redStages(out, land.failed) : [];
+export function landCmd(land, stages = []) {
+  const cmd = stages.length && land.bisect
+    ? stages.map((st) => `(BATON_STAGE='${st.replace(/'/g, "'\\''")}'; export BATON_STAGE\n${land.bisect}\n)`).join(' && ')
+    : land.cmd;
+  return land.preflight ? `printf '%s\\n' '${LAND_PREFLIGHT_START}' && (${land.preflight}\n) && printf '%s\\n' '${LAND_PREFLIGHT_PASS}' && (${cmd}\n)` : cmd;
+}
 // The comment on an issue the land queue sends back to its agent.
 export const bounced = (base, why, text = '') => `Bridge: not landed: ${why}. Fix it in this issue (the branch is still yours: ` +
   `merge or rebase onto \`origin/${base}\` if needed), push, then hand it over again: status \`in_review\` with the label \`${CFG.landLabel}\`.` +
@@ -926,6 +947,57 @@ function milestones(projects, idle, statusOf) {
 // missing or does not merge goes back at once. Logs in state/lands/, state in state/lands.json =
 // { <project key>: { batch: [{ key, branch }], tips: [sha per prefix], g, r, k, stages, logs, wt, pid, log } }. ----
 const LANDS = `${DIR}/lands.json`;
+const landPreflights = new Map();
+function preflightMerges(p, src, ready, tips = []) {
+  if (!ready.length) { landPreflights.delete(p.key); return; }
+  const cache = landPreflights.get(p.key) ?? {};
+  landPreflights.set(p.key, cache);
+  const branches = ready.map((i) => ({ key: i.identifier, branch: i.properties?.branch?.trim() }));
+  const request = JSON.stringify(branches), now = Date.now(), logKey = `landpreflight${p.key}`;
+  const git = (...a) => run('git', ['-C', src, ...a]);
+  const refs = 'refs/baton/land-preflight';
+  let signature, findings;
+  try {
+    if (cache.request !== request || now >= cache.nextFetch) {
+      Object.assign(cache, { request, nextFetch: now + 60000, fetched: false });
+      // A running gate can still read origin/<base> to select its stages.
+      execFileSync('git', ['-C', src, 'fetch', '-q', '--prune', '--no-tags', '--no-auto-gc', '--no-recurse-submodules',
+        '--no-write-fetch-head', '--refmap=', 'origin', `+refs/heads/*:${refs}/*`], { stdio: 'pipe', timeout: 5000 });
+      cache.fetched = true;
+    }
+    if (!cache.fetched) return;
+    const ref = (branch) => `${refs}/${branch}^{commit}`;
+    const base = git('rev-parse', '--verify', ref(p.base));
+    const pending = branches.map((b) => ({ ...b, tip: b.branch && try_(() => git('rev-parse', '--verify', ref(b.branch))) }));
+    const n = tips.indexOf(base), prefixes = n < 0 ? [] : tips.slice(n + 1);
+    signature = JSON.stringify([base, prefixes, pending]);
+    if (signature === cache.signature) return;
+    const results = new Map();
+    findings = landMergePreflight(base, prefixes, pending, (head, tip) => {
+      const key = `${head} ${tip}`;
+      if (results.has(key)) return results.get(key);
+      let result;
+      try {
+        const tree = git('merge-tree', '--write-tree', '--name-only', head, tip).split('\n')[0];
+        result = { head: git('-c', 'user.name=Baton', '-c', 'user.email=baton@localhost', 'commit-tree', '--no-gpg-sign', tree, '-p', head, '-p', tip, '-m', 'Land merge preflight') };
+      } catch (e) {
+        const conflict = e.stdout?.trim();
+        const details = conflict?.split('\n').slice(1).join('\n').trim();
+        if (e.status !== 1 || !details) throw e;
+        result = { conflict: details };
+      }
+      results.set(key, result);
+      return result;
+    });
+  } catch (e) { log(logKey, 'land', p.key, 'merge preflight unavailable', e.message.split('\n')[0]); return; }
+  seen.delete(logKey);
+  for (const { key, conflict } of findings) {
+    const i = ready.find((x) => x.identifier === key);
+    if (conflict) bounce(p, i, `merge preflight: \`${i.properties.branch.trim()}\` does not merge cleanly onto \`origin/${p.base}\``, conflict.slice(0, 1500));
+    else log(`landpreflight${key}`, 'land', key, 'merge preflight conflicts with a queued prefix; recheck at landing');
+  }
+  cache.signature = signature;
+}
 // The issue goes back to the agent that holds it (active again, so its footprint stays reserved): the run resumes and reads why.
 function bounce(p, i, why, text) {
   comment(i.identifier, bounced(p.base, why, text));
@@ -945,8 +1017,15 @@ function lands(projects, issues, byKey, statusOf, runs) {
   const ls = try_(() => JSON.parse(readFileSync(LANDS, 'utf8'))) ?? {}, save = () => writeFileSync(LANDS, JSON.stringify(ls));
   for (const p of Object.values(projects).filter((x) => x.land)) {
     const l = ls[p.key] ??= {}, src = source(p), git = (...a) => run('git', ['-C', l.wt, ...a]);
+    const mine = issues.filter((x) => projects[x.project_id] === p), max = p.land.max ?? 5;
     if (l.pid) {
-      if (alive(l)) continue;
+      if (alive(l)) {
+        if (p.land.mergePreflight) {
+          const inBatch = new Set(l.batch.map((b) => b.key));
+          preflightMerges(p, src, landable(mine.filter((i) => !inBatch.has(i.identifier)), max, statusOf, running), l.tips);
+        }
+        continue;
+      }
       const read = (f) => try_(() => readFileSync(f, 'utf8')) ?? '', ok = read(`${l.log}.exit`).trim() === '0';
       if (l.k === l.batch.length) l.stages = ok ? [] : landStages(p.land, read(l.log)); // the whole batch's red stages
       Object.assign(l, probe(l, ok), { pid: null }); save(); // a throw below must not run this gate's verdict twice
@@ -963,20 +1042,26 @@ function lands(projects, issues, byKey, statusOf, runs) {
         log(null, 'land', p.key, 'landed', b.key, sha.slice(0, 10));
       }
       const red = l.batch[l.r - 1], i = red && byKey[red.key];
-      const st = l.stages ?? [];
-      if (i) bounce(p, i, `the gate \`${p.land.cmd}\` is red on \`${p.base}\` + ${l.batch.slice(0, l.r).map((b) => `\`${b.branch}\``).join(' + ')}` +
-        (st.length ? ` (${st.map((x) => `\`${x}\``).join(', ')})` : '') + (l.r > 1 ? `, ${st.length ? 'those stages ' : ''}green without this branch` : '') + `. Log: ${l.logs[l.r]}`, read(l.logs[l.r]).split('\n').slice(-40).join('\n').slice(-3000));
+      if (i) {
+        const out = read(l.logs[l.r]), preflightFailed = failedLandPreflight(out);
+        const cmd = (preflightFailed && p.land.preflight) || p.land.cmd;
+        const st = preflightFailed ? redStages(out, p.land.failed) : l.stages ?? [];
+        bounce(p, i, `the gate \`${cmd}\` is red on \`${p.base}\` + ${l.batch.slice(0, l.r).map((b) => `\`${b.branch}\``).join(' + ')}` +
+          (st.length ? ` (${st.map((x) => `\`${x}\``).join(', ')})` : '') + (l.r > 1 ? `, ${st.length ? 'those stages ' : ''}green without this branch` : '') + `. Log: ${l.logs[l.r]}`, out.split('\n').slice(-40).join('\n').slice(-3000));
+      }
       dropTree(l, src); ls[p.key] = { seen: l.seen }; save(); continue;
     }
     // seen: key -> when it was first seen ready (kept across batches: an issue that waited out a gate goes in the next one at once).
-    const mine = issues.filter((x) => projects[x.project_id] === p), ready = landable(mine, p.land.max ?? 5, statusOf, running), now = Date.now();
+    const ready = landable(mine, max, statusOf, running), now = Date.now();
     for (const i of landable(mine, Infinity, statusOf).filter((x) => running(x.identifier)))
       log(`landrun${i.identifier}`, 'land', i.identifier, 'waits for its run to end');
     for (const i of landable(mine).filter((x) => x.blockedBy.some((k) => statusOf(k) !== 'done')))
       log(`land${i.identifier}`, 'land', i.identifier, 'waits for', i.blockedBy.filter((k) => statusOf(k) !== 'done').join(','));
     l.seen = Object.fromEntries(landable(mine, Infinity, statusOf, running).map((i) => [i.identifier, l.seen?.[i.identifier] ?? now])); save();
-    if (!landDue(ready.length, (now - Math.min(now, ...Object.values(l.seen))) / 1000, mine.some((x) => x.status === 'in_progress' || running(x.identifier)), p.land.holdSec, p.land.max ?? 5)) {
-      if (ready.length) log(`land${p.key}`, 'land', p.key, 'hold', ready.map((i) => i.identifier).join(','), `up to ${p.land.holdSec}s for the issues in work`);
+    if (!landDue(ready.length, (now - Math.min(now, ...Object.values(l.seen))) / 1000, mine.some((x) => x.status === 'in_progress' || running(x.identifier)), p.land.holdSec, max)) {
+      if (p.land.mergePreflight) preflightMerges(p, src, ready);
+      const held = ready.filter((i) => i.status === 'in_review');
+      if (held.length) log(`land${p.key}`, 'land', p.key, 'hold', held.map((i) => i.identifier).join(','), `up to ${p.land.holdSec}s for the issues in work`);
       continue;
     }
     Object.assign(l, { wt: wtDir(p, src, '_land'), batch: [], tips: [], logs: {} });
