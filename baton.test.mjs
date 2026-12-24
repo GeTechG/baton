@@ -158,12 +158,17 @@ test('Codex worker trust respects explicit flags in a custom command prefix', ()
 
 test('Codex effort follows the worker on resume and the orchestrator on scheduling calls', () => {
   const a = { provider: 'codex', codexEffort: 'high' };
-  const settings = (args) => args.filter((arg, index) => args[index - 1] === '-c' && arg.startsWith('model_reasoning_effort='));
-  for (const first of [true, false])
-    assert.deepEqual(settings(runCommand(a, 'thread', first, hooks, 'prompt')), ['model_reasoning_effort="high"']);
-  assert.deepEqual(settings(codexOneShot('example', 'medium')), ['model_reasoning_effort="medium"']);
-  assert.deepEqual(settings(codexOneShot('example')), []);
-  assert.deepEqual(settings(runCommand({ ...a, provider: 'claude' }, 'thread', true, hooks, 'prompt')), []);
+  for (const [args, effort] of [
+    [runCommand(a, 'thread', true, hooks, 'prompt'), 'high'],
+    [runCommand(a, 'thread', false, hooks, 'prompt'), 'high'],
+    [codexOneShot('example', 'medium'), 'medium'],
+    [codexOneShot('example'), undefined],
+    [runCommand({ ...a, codexEffort: undefined }, 'thread', true, hooks, 'prompt'), undefined],
+    [runCommand({ ...a, provider: 'claude' }, 'thread', true, hooks, 'prompt'), undefined],
+  ]) {
+    assert.deepEqual(args.flatMap((arg, index) => arg === '--effort' ? [args[index + 1]] : []), effort ? [effort] : []);
+    assert.ok(!args.some((arg) => arg.startsWith('model_reasoning_effort=')));
+  }
 });
 
 test('Codex worker variants set Standard speed, bounded context and matching subagent settings', async () => {
@@ -215,7 +220,7 @@ test('Claude and Antigravity resolve all worker tiers with their own CLI options
   }
   const agy = team(agentProfiles([worker, advisor], 'agy'));
   assert.deepEqual(agy.agents.map((a) => [a.name, a.model]), [
-    ['worker', 'gemini-4-hydrogen-medium'], ['worker-focused', 'gemini-4-neon-medium'], ['worker-heavy', 'gemini-4-neon-high'],
+    ['worker', 'gemini-4-helium-medium'], ['worker-focused', 'gemini-4-neon-medium'], ['worker-heavy', 'gemini-4-neon-high'],
   ]);
   for (const a of agy.agents) for (const first of [true, false]) {
     const argv = runCommand(a, 'session', first, hooks, 'prompt');

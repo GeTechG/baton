@@ -256,7 +256,7 @@ model name when switching providers. Set `claudeEffort`, `codexEffort` or `agyEf
 
 | Profile | Claude Code | Codex | Antigravity CLI |
 | --- | --- | --- | --- |
-| `worker` | Sonnet 5.5 Medium | GPT-6.1 Terra Medium | Gemini 4 Hydrogen Medium |
+| `worker` | Sonnet 5.5 Medium | GPT-6.1 Terra Medium | Gemini 4 Helium Medium |
 | `worker-focused` | Sonnet 5.5 High | GPT-6.1 Terra High | Gemini 4 Neon Medium |
 | `worker-heavy` | Opus 5.5 Medium | GPT-6.2 Sol Medium | Gemini 4 Neon High |
 | `orchestrator` | Sonnet 5.5 | GPT-6.2 Sol Medium | Gemini 4 Neon Medium |
@@ -294,9 +294,13 @@ Until hooks are trusted/installed, workers still read the issue at startup and a
 
 `agent.codexCmd` can override the Codex worker command prefix (default `["codex", "exec", "--approve-for-me"]`).
 Baton adds `--trust` to a custom prefix too, unless it already contains `--trust` or the incompatible `--ignore-user-config` flag.
-Use a CLI that supports the flags above and a worker permission policy that allows the project's Git operations
-and access to the Lific server. For scheduling calls baton uses `codex` from PATH in a temporary directory with
-`--ephemeral --sandbox read-only --ignore-user-config` (or `agy` with `--input-format text --output-format text --disable-slash-commands --print-timeout 120s` and strict tool-denying `--settings`). Both send the prompt on stdin and read the final answer on stdout.
+Use a CLI that supports the flags above, including `--effort` for Codex workers and planning calls, and a worker
+permission policy that allows the project's Git operations and access to the Lific server. For scheduling calls baton
+uses `codex` from PATH in a temporary directory with `--ephemeral --sandbox read-only --ignore-user-config` (or `agy`
+with `--input-format text --output-format text --disable-slash-commands --print-timeout 120s` and strict tool-denying
+`--settings`). Both send the prompt on stdin and read the final answer on stdout.
+Codex may print a notice about reading stdin. Baton closes the planning pipe after sending the prompt, and worker
+stdin is already at EOF.
 Nothing project-specific lives in this repo: `config.json`, `.env` and `local/` are gitignored.
 
 ## Keeping worker context focused

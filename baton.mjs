@@ -186,7 +186,6 @@ export function runSession(r, a) {
     return { session: r.workerSession.session };
   return { session: sameAgent(r, a) ? r.session : null };
 }
-const codexReasoning = (effort) => effort ? ['-c', `model_reasoning_effort=${JSON.stringify(effort)}`] : [];
 const codexStandard = ['-c', 'service_tier="default"'];
 const agentEffort = (a) => a?.[`${a.provider}Effort`];
 const effortFlag = (effort) => effort ? ['--effort', effort] : [];
@@ -224,7 +223,7 @@ export function runCommand(a, session, first, hooks, prompt, cfg = {}, contextDi
   if (a.provider === 'codex') {
     const cmd = cfg.codexCmd ?? ['codex', 'exec', '--approve-for-me'];
     const trust = cmd.includes('--trust') || cmd.includes('--ignore-user-config') ? [] : ['--trust'];
-    return [...cmd, ...trust, '--json', ...hooks.codex, ...model, ...codexReasoning(a.codexEffort), ...codexWorkerSettings(a), ...context,
+    return [...cmd, ...trust, '--json', ...hooks.codex, ...model, ...effortFlag(a.codexEffort), ...codexWorkerSettings(a), ...context,
       ...(first ? [] : ['resume', session]), '--', prompt];
   }
   if (a.provider === 'agy') {
@@ -794,7 +793,7 @@ const agyOneShotSettings = JSON.stringify({ agentMode: '', toolPermission: 'stri
 export const oneShot = (model, effort) => ['-p', '--model', model, ...effortFlag(effort), '--max-turns', '1', '--tools', '', '--strict-mcp-config'];
 export const codexOneShot = (model, effort, answer) => ['exec', '--ephemeral', '--skip-git-repo-check', '--sandbox', 'read-only', '--ignore-user-config',
   '--disable', 'shell_tool', '--disable', 'multi_agent', '--disable', 'apps', '--disable', 'view_image', '--disable', 'goals',
-  '-c', 'web_search="disabled"', ...codexStandard, ...codexReasoning(effort), ...(model ? ['--model', model] : []),
+  '-c', 'web_search="disabled"', ...codexStandard, ...effortFlag(effort), ...(model ? ['--model', model] : []),
   ...(answer ? ['--json', '--output-last-message', answer] : []), '-'];
 export const agyOneShot = (model, effort) => ['--input-format', 'text', '--output-format', 'text', '--disable-slash-commands',
   '--print-timeout', '120s', '--settings', agyOneShotSettings, ...(model ? ['--model', model] : []), ...effortFlag(effort)];
