@@ -15,7 +15,7 @@
     "description": "Coding worker for bounded but nontrivial debugging or implementation with a known subsystem and a focused verification path"
   }, {
     "name": "worker-heavy",
-    "model": { "claude": "claude-opus-5-5", "codex": "gpt-6.3-astra", "agy": "gemini-4-neon-high" },
+    "model": { "claude": "claude-opus-5-5", "codex": "gpt-6.3-astra", "agy": "gemini-4-neon-xhigh" },
     "codexEffort": "medium",
     "compactTokens": { "claude": 200000, "codex": 240000 },
     "description": "Coding worker for difficult cross-subsystem diagnosis, risky migrations or interface changes, concurrency, or regressions spanning platforms"
