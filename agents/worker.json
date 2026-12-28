@@ -1,6 +1,6 @@
 {
   "name": "worker",
-  "model": { "claude": "claude-sonnet-5-5", "codex": "gpt-6.1-terra", "agy": "gemini-helium-medium" },
+  "model": { "claude": "claude-sonnet-5-5", "codex": "gpt-6.2-sol", "agy": "gemini-helium-medium" },
   "claudeEffort": "medium",
   "codexEffort": "medium",
   "codexToolOutputTokens": 4000,
@@ -8,14 +8,14 @@
   "description": "General coding worker for routine changes, focused bug fixes, and tests with clear acceptance criteria",
   "variants": [{
     "name": "worker-focused",
-    "model": { "claude": "claude-sonnet-5-5", "codex": "gpt-6.1-terra", "agy": "gemini-4-neon-medium" },
+    "model": { "claude": "claude-sonnet-5-5", "codex": "gpt-6.2-sol", "agy": "gemini-4-neon-medium" },
     "claudeEffort": "high",
-    "codexEffort": "high",
+    "codexEffort": "xhigh",
     "compactTokens": { "claude": 200000, "codex": 200000 },
     "description": "Coding worker for bounded but nontrivial debugging or implementation with a known subsystem and a focused verification path"
   }, {
     "name": "worker-heavy",
-    "model": { "claude": "claude-opus-5-5", "codex": "gpt-6.2-sol", "agy": "gemini-4-neon-high" },
+    "model": { "claude": "claude-opus-5-5", "codex": "gpt-6.3-astra", "agy": "gemini-4-neon-high" },
     "codexEffort": "medium",
     "compactTokens": { "claude": 200000, "codex": 240000 },
     "description": "Coding worker for difficult cross-subsystem diagnosis, risky migrations or interface changes, concurrency, or regressions spanning platforms"
