@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { list, overlaps, meta, whyNot, clashes, landDefer, notifyStep, repoMap, freshStep, runStep, limitedUntil, agentEnv, agentPath, tail, holder, snapshot, refuse, stillRefused, again, fixes, offer, slots, offered, said, team, picks, reason, oneShot, profile, sameAgent, runCommand, codexThread, codexOneShot, agySession, agyOneShot, byBoard, footprintPolicy, requestedFootprint, firstPrompt, setup, reap, milestoneQueueEmpty, milestoneDue, landedWork, redStages, culprit, excerpt, fixIssue, landable, lateWork, landDue, probe, landStages, landCmd, bounced, news, inboxSettings, inboxHook, runMark, marked, lificWrapper, unseen, ownBranch, addTree } from './baton.mjs';
 import { landMergePreflight } from './baton.mjs';
-import { advisorRequest, agentProfiles, consulting, consultation, issueAgent, runPrompt, runSession } from './baton.mjs';
+import { advisorRequest, agentProfiles, consulting, consultation, issueAgent, providerFor, runPrompt, runSession } from './baton.mjs';
 import { codexUsage, jsonLines, usageSummary, weeklyQuota } from './usage.mjs';
 import { checkPreview } from './scripts/check-log.mjs';
 import { checkpointText } from './scripts/worker-context.mjs';
@@ -87,6 +87,67 @@ test('provider selection keeps legacy profiles, picks the matching model and all
   assert.ok(sameAgent({ agent: 'worker', provider: 'agy' }, { name: 'worker', provider: 'agy' }));
   assert.ok(!sameAgent({ agent: 'old', provider: 'codex' }, { name: 'worker', provider: 'codex' }));
   assert.throws(() => profile({}, 'other'), /unknown agent provider/);
+});
+
+test('provider map splits orchestrator, advisor and worker roles, with optional per-variant and default fallbacks', async () => {
+  const { readFileSync } = await import('node:fs');
+  const worker = JSON.parse(readFileSync('agents/worker.json', 'utf8'));
+  const advisor = JSON.parse(readFileSync('agents/advisor.json', 'utf8'));
+  const orchestrator = JSON.parse(readFileSync('agents/orchestrator.json', 'utf8'));
+
+  const split = { orchestrator: 'agy', advisor: 'claude', worker: 'codex' };
+  assert.equal(providerFor(undefined, 'worker'), 'claude');
+  assert.equal(providerFor('codex', 'advisor'), 'codex');
+  assert.equal(providerFor(split, 'orchestrator'), 'agy');
+  assert.equal(providerFor(split, 'boss', 'boss'), 'agy');
+  assert.equal(providerFor(split, 'advisor'), 'claude');
+  assert.equal(providerFor(split, 'worker'), 'codex');
+  assert.equal(providerFor(split, 'worker-focused'), 'codex');
+  assert.equal(providerFor(split, 'reviewer'), 'codex');
+  assert.equal(providerFor({ advisor: 'agy', default: 'codex' }, 'orchestrator'), 'codex');
+  assert.equal(providerFor({ advisor: 'agy', default: 'codex' }, 'worker'), 'codex');
+  assert.equal(providerFor({ advisor: 'agy', default: 'codex' }, 'advisor'), 'agy');
+  assert.equal(providerFor({ advisor: 'agy' }, 'orchestrator'), 'claude');
+  assert.equal(providerFor({ advisor: 'agy' }, 'worker'), 'claude');
+  assert.throws(() => providerFor({ worker: 'other' }, 'worker'), /unknown agent provider/);
+  assert.throws(() => providerFor(['codex'], 'worker'), /unknown agent provider/);
+  assert.throws(() => agentProfiles([worker], { advisor: 'other' }), /unknown agent provider/);
+
+  const resolved = team(agentProfiles([worker, advisor, orchestrator], split));
+  assert.deepEqual([resolved.o.provider, resolved.o.model], ['agy', orchestrator.model.agy]);
+  assert.deepEqual([resolved.advisor.provider, resolved.advisor.model], ['claude', advisor.model.claude]);
+  assert.deepEqual(resolved.agents.map((a) => [a.name, a.provider, a.model]), [
+    ['worker', 'codex', worker.model.codex],
+    ['worker-focused', 'codex', worker.variants[0].model.codex],
+    ['worker-heavy', 'codex', worker.variants[1].model.codex],
+  ]);
+
+  const tiered = team(agentProfiles([worker, advisor, orchestrator], { ...split, 'worker-heavy': 'agy' }));
+  assert.deepEqual(tiered.agents.map((a) => [a.name, a.provider, a.model]), [
+    ['worker', 'codex', worker.model.codex],
+    ['worker-focused', 'codex', worker.variants[0].model.codex],
+    ['worker-heavy', 'agy', worker.variants[1].model.agy],
+  ]);
+
+  // A variant without its own model map still resolves the model for its overridden provider from the parent map.
+  const inheritedModel = { ...worker, variants: [{ name: 'worker-heavy', description: 'Heavy' }] };
+  assert.deepEqual(agentProfiles([inheritedModel], { worker: 'codex', 'worker-heavy': 'agy' }).find((a) => a.name === 'worker-heavy').model,
+    worker.model.agy);
+
+  // Explicit provider in a local profile or variant overrides config.json; custom orchestrator name inherits `orchestrator`.
+  const localAdvisor = { ...advisor, provider: 'agy' };
+  const customOrch = { ...orchestrator, name: 'boss' };
+  const localWorker = { ...worker, provider: 'claude', variants: [{ ...worker.variants[1], provider: 'codex' }] };
+  const overridden = team(agentProfiles([localWorker, localAdvisor, customOrch], { orchestrator: 'agy', advisor: 'codex', worker: 'agy', 'worker-heavy': 'agy' }, 'boss'), 'boss');
+  assert.equal(overridden.o.provider, 'agy');
+  assert.equal(overridden.advisor.provider, 'agy');
+  assert.equal(overridden.agents.find((a) => a.name === 'worker').provider, 'claude');
+  assert.equal(overridden.agents.find((a) => a.name === 'worker-heavy').provider, 'codex');
+
+  // A standalone local variant file without its own provider inherits `worker` unless named explicitly.
+  const standaloneHeavy = { name: 'worker-heavy', model: { codex: 'sol', agy: 'neon' }, instructions: 'Heavy' };
+  assert.equal(agentProfiles([worker, standaloneHeavy], split).find((a) => a.name === 'worker-heavy').provider, 'codex');
+  assert.equal(agentProfiles([worker, standaloneHeavy], { ...split, 'worker-heavy': 'agy' }).find((a) => a.name === 'worker-heavy').provider, 'agy');
 });
 
 const hooks = inboxSettings("/tmp/a worker's hooks/inbox.cjs");
@@ -178,7 +239,7 @@ test('Codex worker variants set Standard speed, bounded context and matching sub
   const advisor = JSON.parse(readFileSync('agents/advisor.json', 'utf8'));
   const profiles = team(agentProfiles([worker, advisor], 'codex'));
   assert.deepEqual(profiles.agents.map((a) => [a.name, a.model, a.codexEffort]), [
-    ['worker', 'gpt-6.1-terra', 'medium'], ['worker-focused', 'gpt-6.1-terra', 'high'], ['worker-heavy', 'gpt-6.2-sol', 'medium'],
+    ['worker', 'gpt-6.2-sol', 'medium'], ['worker-focused', 'gpt-6.2-sol', 'xhigh'], ['worker-heavy', 'gpt-6.3-astra', 'medium'],
   ]);
   const thresholds = { worker: 160000, 'worker-focused': 200000, 'worker-heavy': 240000 };
   for (const a of profiles.agents) for (const first of [true, false]) {
@@ -221,7 +282,7 @@ test('Claude and Antigravity resolve all worker tiers with their own CLI options
   }
   const agy = team(agentProfiles([worker, advisor], 'agy'));
   assert.deepEqual(agy.agents.map((a) => [a.name, a.model]), [
-    ['worker', 'gemini-helium-medium'], ['worker-focused', 'gemini-4-neon-medium'], ['worker-heavy', 'gemini-4-neon-high'],
+    ['worker', 'gemini-4-hydrogen-high'], ['worker-focused', 'gemini-4-neon-medium'], ['worker-heavy', 'gemini-4-neon-xhigh'],
   ]);
   for (const a of agy.agents) for (const first of [true, false]) {
     const argv = runCommand(a, 'session', first, hooks, 'prompt');

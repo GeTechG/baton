@@ -158,18 +158,36 @@ export const advisorRequest = (i) => {
   return Number.isSafeInteger(id) && id > 0 ? id : null;
 };
 export const consulting = (i, r) => isWorker(holder(i, r)) && (advisorRequest(i) !== null || r?.agent === 'advisor');
+const PROVIDERS = ['claude', 'codex', 'agy'];
+const checkProvider = (p) => {
+  if (!PROVIDERS.includes(p)) throw new Error(`unknown agent provider "${p}"`);
+  return p;
+};
+// config.json `provider`: a string for every role, or a map keyed by role (`orchestrator`, `advisor`, `worker`),
+// specific agent/variant name, and optional `default`.
+export function providerFor(cfg, name, orchestrator = 'orchestrator') {
+  if (cfg == null) return 'claude';
+  if (typeof cfg === 'string') return checkProvider(cfg);
+  if (typeof cfg !== 'object' || Array.isArray(cfg)) throw new Error(`unknown agent provider "${cfg}"`);
+  for (const v of Object.values(cfg)) if (v != null) checkProvider(v);
+  if (name && Object.hasOwn(cfg, name) && cfg[name] != null) return cfg[name];
+  if (name === orchestrator && cfg.orchestrator != null) return cfg.orchestrator;
+  if (name && name !== 'advisor' && name !== orchestrator && cfg.worker != null) return cfg.worker;
+  return cfg.default ?? 'claude';
+}
 // Bundled profiles carry provider-specific model defaults. A local profile may name its model directly.
-export function profile(a, fallback = 'claude') {
-  const provider = a.provider ?? fallback;
-  if (!['claude', 'codex', 'agy'].includes(provider)) throw new Error(`unknown agent provider "${provider}"`);
+export function profile(a, fallback = 'claude', orchestrator = 'orchestrator') {
+  const provider = checkProvider(a.provider ?? providerFor(fallback, a.name, orchestrator));
   return { ...a, provider, model: typeof a.model === 'string' ? a.model : a.model?.[provider] };
 }
-export function agentProfiles(all, fallback) {
-  const profiles = new Map(all.map((a) => [a.name, a]));
-  for (const [name, a] of profiles) profiles.set(name, profile(a, fallback));
-  for (const a of [...profiles.values()]) for (const variant of a.variants ?? []) {
+export function agentProfiles(all, fallback, orchestrator = 'orchestrator') {
+  providerFor(fallback);
+  const raw = new Map(all.map((a) => [a.name, a])), profiles = new Map();
+  for (const [name, a] of raw) profiles.set(name, profile(a, fallback, orchestrator));
+  for (const [name, a] of raw) for (const variant of a.variants ?? []) {
     if (profiles.has(variant.name)) continue;
-    const resolved = profile({ ...a, ...variant }, a.provider);
+    const explicit = typeof fallback === 'object' && fallback && Object.hasOwn(fallback, variant.name) ? fallback[variant.name] : null;
+    const resolved = profile({ ...a, ...variant, provider: variant.provider ?? explicit ?? profiles.get(name).provider }, fallback, orchestrator);
     if (resolved.model) profiles.set(resolved.name, resolved);
   }
   return [...profiles.values()];
@@ -646,7 +664,7 @@ const alive = (r) => !!r?.pid && try_(() => process.kill(r.pid, 0)) === true;
 function loadAgents() {
   const dirs = [resolve(ROOT, 'agents'), resolve(ROOT, CFG.agents ?? 'local/agents')].filter(existsSync);
   const all = dirs.flatMap((d) => readdirSync(d).filter((f) => f.endsWith('.json')).sort().map((f) => JSON.parse(readFileSync(`${d}/${f}`, 'utf8'))));
-  return agentProfiles(all, CFG.provider);
+  return agentProfiles(all, CFG.provider, CFG.orchestrator);
 }
 
 // The local checkout the issue worktrees hang off: the configured one (p.path), else baton's own clone.
@@ -841,7 +859,7 @@ function estimateFootprint(p, i, o) { // bounded, fresh LLM call; persisted on t
   const files = repoMap(gh('api', `repos/${p.repo}/git/trees/${p.base}?recursive=1`, '-q', '.tree[].path').split('\n'));
   const prompt = `Repo paths:\n${files}\n\nTask:\n${i.title}\n${i.description ?? ''}\n\n${p.footprintHint ?? ''}\n` +
     'Reply with ONLY a comma-separated list of repo paths this task will create or edit.';
-  const provider = o?.provider ?? CFG.provider ?? 'claude';
+  const provider = o?.provider ?? providerFor(CFG.provider, CFG.orchestrator ?? 'orchestrator', CFG.orchestrator);
   const effort = provider === 'claude' ? undefined : agentEffort(o);
   const out = ask(provider, provider === 'claude' ? 'haiku' : o?.model, prompt, effort, 'footprint').trim(); // stdin: argv has a size limit
   const fp = list(out);

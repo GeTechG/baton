@@ -114,7 +114,7 @@ stage names and quoted output as written.
      }
    }
    ```
-   Optional: `orchestrator`, `agents`, `maxWave`, `maxRuns`, `waveRetrySec`, `stateDir`, `tickSec`, `humanLabel`, `freshLabel`, `landLabel`, `notify.ntfy` (topic URL), `agent.user`, `agent.cmd`,
+   Optional: `provider`, `orchestrator`, `agents`, `maxWave`, `maxRuns`, `waveRetrySec`, `stateDir`, `tickSec`, `humanLabel`, `freshLabel`, `landLabel`, `notify.ntfy` (topic URL), `agent.user`, `agent.cmd`,
    `herdr` (`true`, or `{ "workspace": "baton-agents" }`: the label of the workspace the tabs go to, in the default Herdr session, which must be running).
 4. `scripts/up.sh` (or, with `.env` exported, `npm start` / `node baton.mjs --once` for one tick). State and `bridge.log` go to `state/`.
 
@@ -262,8 +262,17 @@ selected CLI, authenticate it as the OS user that runs baton, and add this top-l
 
 (or `"provider": "agy"`).
 
-To mix providers, set `"provider": "codex"`, `"provider": "agy"`, or `"provider": "claude"` in an individual agent's JSON file. For example,
-copy `agents/worker.json` to `local/agents/worker.json` and add `"provider": "agy"` to run that worker with Antigravity CLI.
+To mix providers by role in `config.json`, set `"provider"` to an object keyed by `orchestrator`, `advisor` and `worker` (and optionally specific agent or variant names such as `worker-focused` or `worker-heavy`, plus `default` as a fallback instead of `"claude"`):
+
+```json
+"provider": {
+  "orchestrator": "agy",
+  "advisor": "claude",
+  "worker": "codex"
+}
+```
+
+Worker variants (`worker-focused`, `worker-heavy`) and custom issue agents inherit `"worker"` unless overridden by name in the `"provider"` object. You can also set `"provider": "codex"`, `"provider": "agy"`, or `"provider": "claude"` in an individual agent's JSON file (for example under `local/agents/`); a profile's own `"provider"` takes precedence over `config.json`.
 The orchestrator's provider handles both wave selection and footprint estimation. Local profiles can specify `model`
 as a model name for the selected provider, or as an object keyed by provider. Check any local profiles with a fixed
 model name when switching providers. Set `claudeEffort`, `codexEffort` or `agyEffort` in each agent's JSON profile to choose its reasoning effort
