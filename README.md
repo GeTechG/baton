@@ -90,8 +90,8 @@ stage names and quoted output as written.
   workspace with the detailed live view of its agent (`node watch.mjs <KEY>`): what it says, every tool call and skill,
   the head of every result. The agent itself runs headless as always; to tell it something, comment on the issue.
 - **Land queue** (a project's `land`): an agent does not merge its own branch. It pushes it, names it in the issue's
-  `branch` property and hands the issue over: `in_review` with the label `land` (`landLabel`). baton merges every ready
-  branch of the project in one batch, runs the landing gate once on the whole batch and pushes it; a red batch is
+  `branch` property and hands the issue over: `in_review` with the label `land` (`landLabel`). baton groups ready
+  branches into batches, runs the landing gate once on the whole batch and pushes it; a red batch is
   bisected, and the branch that turns it red goes back to its agent (`active` again, with the gate's output in a
   `Bridge:` comment), while the branches before it land. Details under *Adding a project*.
 - **Fresh start:** label `fresh` on an issue = its next run starts with a new session and a new worktree (baton drops both, stops the worktree's processes as on close, and removes the label; unpushed work in the old worktree is lost).
@@ -194,8 +194,25 @@ never wait for it.
 An issue is ready to land when it is `in_review`, has the label `land` (`landLabel`; create it in the project), no
 `needs-human` and no blocker that is not `done` (a blocker in the queue lands first, the issue in the batch after it;
 `bridge.log`: `land <KEY> waits for <blockers>`), its `branch` property names a branch on origin, and the agent run that handed it over has ended (its `Stop` hooks, a review gate, may still commit; `bridge.log`: `land <KEY> waits for its run to end`); what has to happen before that (a review, human QA)
-is the repo's rules. With `mergePreflight`, baton checks waiting branches in board order while the queue is holding or
-another batch is running. It fetches to private refs on a queue change and every minute while issues wait. The check
+is the repo's rules.
+
+Baton takes ready issues in three groups, preserving board order within each group.
+
+1. Issues a maintainer marked with the optional `land-first` label.
+2. Defect reports (a nonblank `defect-signature` property) that directly block at least one other issue in the
+   scheduler's open set (`todo`, `active` or `in_review`, including other configured projects).
+3. All other ready issues.
+
+Create `land-first` in Lific if needed, then use `lific issue update <KEY> --add-label land-first` or
+`--remove-label land-first`. This affects the next selection only. Every readiness check, the batch cap and the
+gate still apply. The label stays until removed. Use a native blocker for a required order, for example
+`lific issue link <FIX> <DEPENDENT>`. Only a blocker makes the dependent wait for the fix to land.
+
+With `mergePreflight`, baton checks **all** ready branches outside the running batch in landing order, including
+those beyond `max`. It uses the batch fetch to check the remaining queue before the gate. While holding or
+running a batch it fetches to private refs in the
+background on a queue change and every minute while issues wait. A fetch has 15 seconds. After a failure baton
+retries after 10 seconds, then every minute. A failed fetch cannot send work back to an agent. The check
 compares each branch with the current base and the ordered candidates, including the possible landing prefixes of a
 running batch. If a branch conflicts with the base and every candidate prefix, it goes back to its agent immediately.
 A conflict with only a candidate prefix is logged and rechecked when the batch is built. The actual batch always runs
@@ -204,15 +221,23 @@ normal Git merges. This option requires `git merge-tree --write-tree --name-only
 While no batch of the project is in work, baton takes the ready issues; with `holdSec`, only once the oldest of
 them has waited that long (seconds, counted from when baton first saw it ready, a gate it waited out included) while
 another issue of the project is `active`, so a branch handed over a minute later shares the gate (none `active`, or
-`max` ready: no wait; `bridge.log` says `land <KEY> hold`). It takes them (board order, at most `max`,
+`max` ready: no wait; `bridge.log` says `land <KEY> hold`). It takes them (landing order, at most `max`,
 default 5), merges their branches one after another onto `origin/<base>` in a clean worktree `<worktrees>/_land`
 (`git merge --no-ff`, subject `Merge <branch> (<KEY>)`, so the milestone's bisect finds the issue) and runs `cmd` there,
 detached like the milestone, after the project's `setup`, under `timeout timeoutSec` (default 2400). An optional
 `preflight` command runs first on the same tree, under the same timeout. Use a short check that can reject a candidate.
 When it passes, the full `cmd` runs, including any stages it already selects. When the batch fails preflight, bisection
 uses the full command on any prefix that passes preflight. The gate sees the batch as one
-change against `origin/<base>`. Green: baton pushes the merged commit to `<base>` (a plain push: if the base
-has moved meanwhile, it is rejected and the batch is tried again from the start), sets each issue `done` with a comment,
+change against `origin/<base>`.
+
+During each gate and bisect probe, baton checks the remote base about once per minute, even with no waiting
+branches or with `mergePreflight` off. If it moves, baton discards the obsolete result and rebuilds from the
+current queue and new base with a full gate. On Linux it stops the old gate early if its PID still belongs to
+the land worktree. Otherwise it waits for it to exit. Before acting on any result baton checks the remote base
+again. If unreachable, it keeps the result pending and retries after 10 seconds, then every minute.
+A rejected plain push also leaves the batch queued, including any branch under suspicion during bisection.
+
+On green, baton pushes the merged commit to `<base>`, sets each issue `done` with a comment,
 and deletes its branch on origin (`bridge.log`: `land <project> branch kept <branch>` if that fails). When such an issue's worktree is then cleaned up and holds commits past the branch tip that landed (made after the hand-off), baton does not drop them with it: the issue is `active` again with a `Bridge:` comment asking to push them and hand it over again (`bridge.log`: `land <KEY> reopened`). Red: the batch's prefixes (the base plus its first k branches) are bisected, each with
 the full `cmd`, so at most 1 + log2(n) gate runs. With `failed` and `bisect` set (as for the milestone), a red batch
 whose output names its red stages (`failed`: a regex, capture group 1 = a stage's label, one per line) is bisected on
@@ -409,6 +434,10 @@ Baton contribute to that percentage, and any separate Codex logins used for plan
 and what not to do by hand. Install: `npx skills add GeTechG/baton` (add `-g` for all your projects).
 
 ## Tests
+- `node land-status.mjs` reads the latest local snapshot for every land queue. It shows the batch or bisect
+  prefix, elapsed seconds, last reported log step, log path, pending branches in selection order, priority,
+  blockers and merge preflight warnings. A log step may already have finished, especially in parallel gates.
+  This command needs no tracker login and runs no Git commands. Older snapshots lack the queue and start time.
 - `node watch.mjs` — live view of what every running agent is doing (run it in a spare terminal pane).
   `node watch.mjs <KEY>` shows one issue from the start of its log. Both show the model and configured reasoning effort
   for active runs when available and on each new run that names a model.
