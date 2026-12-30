@@ -3,7 +3,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { list, overlaps, meta, whyNot, clashes, landDefer, notifyStep, repoMap, freshStep, runStep, limitedUntil, agentEnv, agentPath, tail, holder, snapshot, refuse, stillRefused, again, fixes, offer, slots, offered, said, team, picks, reason, oneShot, profile, sameAgent, runCommand, codexThread, codexOneShot, agySession, agyOneShot, byBoard, footprintPolicy, requestedFootprint, firstPrompt, setup, reap, milestoneQueueEmpty, milestoneDue, landedWork, redStages, culprit, excerpt, fixIssue, landable, lateWork, landDue, probe, landStages, landCmd, bounced, news, inboxSettings, inboxHook, runMark, marked, lificWrapper, unseen, ownBranch, addTree } from './baton.mjs';
-import { finishedRun, keepRetry, landMergePreflight } from './baton.mjs';
+import { landStatus } from './land-status.mjs';
+import { finishedRun, keepRetry, landMergePreflight, landQueue, landRefresh, landBaseChanged, staleGateAction, redBranch } from './baton.mjs';
 import { advisorRequest, agentProfiles, consulting, consultation, issueAgent, providerFor, runPrompt, runSession } from './baton.mjs';
 import { codexUsage, jsonLines, usageSummary, weeklyQuota } from './usage.mjs';
 import { checkPreview, memoryStep, parseMeminfo, readCheckRecords, slotTimeout } from './scripts/check-log.mjs';
@@ -1413,6 +1414,65 @@ test('land queue: in review with the land label, not for a person, board order, 
   const status = { 'B-1': 'done', 'B-2': 'todo', 'A-1': 'in_review' }, statusOf = (k) => status[k];
   const blocked = [r('A-1', ['land']), { ...r('A-7', ['land']), blockedBy: ['B-1'] }, { ...r('A-8', ['land']), blockedBy: ['B-1', 'B-2'] }, { ...r('A-9', ['land']), blockedBy: ['A-1'] }];
   assert.deepEqual(landable(blocked, Infinity, statusOf).map((i) => i.identifier), ['A-1', 'A-7']); // A-9 lands after A-1, not with it
+});
+
+test('land order promotes marked issues then defects that block open work, while preserving gates and board ties', () => {
+  const r = (key, labels = [], signature = '') => ({ ...issue(key, {}, ['land', ...labels]), status: 'in_review',
+    properties: { 'defect-signature': signature } });
+  const mine = [r('A'), r('B', [], 'bug-b'), r('C', [], 'bug-c'), r('D', ['land-first']), r('E', ['land-first']),
+    r('F', ['land-first', 'needs-human']), r('G', ['land-first']), { ...r('H', ['land-first']), blockedBy: ['B', 'done'] },
+    r('I'), r('J', [], 'bug-j'), issue('todo')];
+  const all = [...mine, issue('other', { bb: ['A', 'J'] }, [], 'other')];
+  const queue = landQueue(mine, all, (k) => k === 'done' ? 'done' : 'in_review', (k) => k === 'G', [{ key: 'I' }]);
+  const ready = queue.filter((x) => !x.wait);
+  assert.deepEqual(ready.map((x) => x.key), ['D', 'E', 'B', 'J', 'A', 'C']);
+  assert.deepEqual(ready.map((x) => x.priority), ['land-first', 'land-first', 'unblocks', 'unblocks', '', '']);
+  assert.deepEqual(queue.filter((x) => x.wait).map((x) => x.wait), ['needs-human', 'worker', 'B']);
+  assert.equal(mine[0].identifier, 'A');
+});
+
+test('land checks every ready branch past the batch limit and excludes the batch already running', () => {
+  const mine = Array.from({ length: 9 }, (_, n) => ({ ...issue(String(n), {}, ['land']), status: 'in_review' }));
+  const batch = mine.slice(0, 2).map((i) => ({ key: i.identifier }));
+  const queue = landQueue(mine, mine, () => 'done', () => false, batch);
+  const ready = queue.map(({ key }) => ({ key, tip: key }));
+  assert.equal(ready.length, 7);
+  assert.deepEqual(landMergePreflight('base', ['first', 'both'], ready, (head, tip) =>
+    tip === '8' ? { conflict: 'path' } : { head: head + tip }), [{ key: '8', conflict: 'path' }]);
+});
+
+test('land base monitoring retries a failed fetch early and invalidates a gate only on a confirmed move', () => {
+  assert.deepEqual([0, 1, 2, 3].map((n) => landRefresh(100, n)), [60100, 10100, 60100, 60100]);
+  const tips = ['old', 'first', 'all'];
+  assert.equal(landBaseChanged([], 'new'), false);
+  assert.equal(landBaseChanged(tips, null), false);
+  assert.equal(landBaseChanged(tips, 'old'), false);
+  assert.equal(landBaseChanged(tips, 'new'), true);
+  assert.equal(landBaseChanged(tips, 'first'), true);
+});
+
+test('land only stops a verified stale gate and never blames a branch after a rejected push', () => {
+  assert.equal(staleGateAction(true, '/land', '/land'), 'stop');
+  assert.equal(staleGateAction(true, '/land', '/another'), 'wait');
+  assert.equal(staleGateAction(true, null, null), 'wait');
+  assert.equal(staleGateAction(false, '/land', null), 'rebuild');
+  const l = { batch: [{ key: 'A' }, { key: 'B' }], r: 2 };
+  assert.equal(redBranch(l, false).key, 'B');
+  assert.equal(redBranch(l, true), null);
+  assert.equal(redBranch({ ...l, r: 3 }, false), null);
+});
+
+test('land status distinguishes the active prefix, its elapsed time, pending branches and stale work', () => {
+  const l = { pid: 1, started: 1000, batch: [{ key: 'A' }, { key: 'B' }], k: 1, stages: ['build'], tips: ['base'],
+    queue: [{ key: 'C', priority: 'land-first' }, { key: 'D', wait: 'A' }, { key: 'E' }],
+    preview: { state: 'checked', conflicts: ['C'], missing: ['E'] } };
+  const view = landStatus('APP', l, 42000, '▶ stage 1\n✓ stage 1\n▶ stage 2\nmore output');
+  for (const match of [/bisect A on base · 41s/, /outside probe  B/, /probe stages  build/, /last reported  ▶ stage 2/,
+    /C  ready · land-first · merge conflict/, /D  waiting for A/, /E  ready · missing branch/]) assert.match(view, match);
+  assert.match(landStatus('APP', { ...l, stale: 'new' }, 42000), /base moved to new/);
+  assert.match(landStatus('APP', { ...l, retryAt: 9 }, 42000), /waiting to verify/);
+  assert.match(landStatus('APP', { queue: [] }, 0), /idle/);
+  assert.match(landStatus('APP', { seen: {} }, 0), /snapshot unavailable/);
 });
 
 test('land queue: a branch is not taken while the run that handed it over is still going (its Stop hooks may still commit)', () => {

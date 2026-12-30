@@ -56,7 +56,9 @@ fighting the scheduler.
   yet, say so in a comment and add `needs-human`.
 - **Land queue** (when the repo's `AGENTS.md` says baton lands changes): do not merge into the base branch yourself.
   Push the branch, `lific issue update <KEY> --set branch=<branch>`, then `--status in_review --add-label land`, and stop.
-  baton merges every ready branch of the project in one batch (a branch whose issue has a blocker not yet `done` waits
+  Leave the optional `land-first` label to maintainers. Use native blockers for required dependencies. Baton prioritizes
+  marked issues, then defect reports that block open work, preserving board order within each group.
+  Baton groups ready branches into batches (a branch whose issue has a blocker not yet `done` waits
   for it, so hand over even while one is open), runs the landing gate once and pushes; you need not
   rebase onto a base that moved. If the batch is red because of your branch, or it does not merge onto the base, the
   issue comes back `active` with the check's output in a `Bridge:` comment, sometimes while another batch is still
@@ -112,6 +114,7 @@ comment explains each decision.
 | `needs-human` | label | Parked for a human; baton will not run it and pings the human once. |
 | `fresh` | label | Next run starts with a new session and a new worktree; baton removes the label. |
 | `land` | label | With `in_review`: the branch is ready for baton's land queue. Removed when the issue comes back. |
+| `land-first` | label | Optional maintainer priority at the next land selection. All gates still apply. |
 | `branch` | property | The pushed branch the land queue merges. Set by the agent. |
 
 Label names and the wave size are configurable in baton's `config.json`; the names above are the defaults.
