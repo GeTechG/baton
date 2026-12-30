@@ -3,10 +3,10 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { list, overlaps, meta, whyNot, clashes, landDefer, notifyStep, repoMap, freshStep, runStep, limitedUntil, agentEnv, agentPath, tail, holder, snapshot, refuse, stillRefused, again, fixes, offer, slots, offered, said, team, picks, reason, oneShot, profile, sameAgent, runCommand, codexThread, codexOneShot, agySession, agyOneShot, byBoard, footprintPolicy, requestedFootprint, firstPrompt, setup, reap, milestoneQueueEmpty, milestoneDue, landedWork, redStages, culprit, excerpt, fixIssue, landable, lateWork, landDue, probe, landStages, landCmd, bounced, news, inboxSettings, inboxHook, runMark, marked, lificWrapper, unseen, ownBranch, addTree } from './baton.mjs';
-import { landMergePreflight } from './baton.mjs';
+import { finishedRun, keepRetry, landMergePreflight } from './baton.mjs';
 import { advisorRequest, agentProfiles, consulting, consultation, issueAgent, providerFor, runPrompt, runSession } from './baton.mjs';
 import { codexUsage, jsonLines, usageSummary, weeklyQuota } from './usage.mjs';
-import { checkPreview, memoryStep, parseMeminfo } from './scripts/check-log.mjs';
+import { checkPreview, memoryStep, parseMeminfo, readCheckRecords, slotTimeout } from './scripts/check-log.mjs';
 import { checkpointText } from './scripts/worker-context.mjs';
 
 const issue = (key, props = {}, labels = [], project_id = 'app') => meta({ identifier: key, project_id, labels, status: 'todo',
@@ -351,6 +351,131 @@ test('baton-check preserves argv, exit status and both streams in a private log'
   assert.equal(check(process.execPath, '-e', 'process.kill(process.pid, "SIGTERM")').status, 143);
   assert.equal(check('timeout', '0.1', process.execPath, '-e', 'setInterval(() => {}, 1000)').status, 124);
   assert.equal(check(`${dir}/missing-command`).status, 127);
+});
+
+test('a timeout must end in the initial slot queue, with no test output anywhere after admission', () => {
+  const header = 'test slots: 1 slot for the whole run\n';
+  const wait = 'waiting for test slots: 0/12 free, need 1 — busy\n';
+  const queue = header + wait.repeat(200);
+  assert.equal(slotTimeout(124, queue), true);
+  assert.equal(slotTimeout(124, '▶ lint\n  ⊘ skipped — no changes\n' + queue), true);
+  for (const status of [0, 1, 137]) assert.equal(slotTimeout(status, queue), false);
+  for (const log of ['', wait, header, header + 'waiting for test slots', queue + '▶ tests\n', queue + 'FAIL: test\n',
+    header + '▶ slow test\n' + wait.repeat(200), 'FAIL: assertion\n' + queue, '▶ tests\n' + queue])
+    assert.equal(slotTimeout(124, log), false);
+});
+
+test('baton-check records a slot timeout only before the first stage, keeping parallel checks separate', async (t) => {
+  const { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } = await import('node:fs');
+  const { tmpdir } = await import('node:os'), { spawnSync } = await import('node:child_process');
+  const dir = mkdtempSync(`${tmpdir()}/baton-check-`);
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const git = (...args) => execFileSync('git', args, { cwd: dir, timeout: 5000, encoding: 'utf8' });
+  git('init', '-q');
+  writeFileSync(`${dir}/resolution`, 'staged');
+  git('add', 'resolution');
+  writeFileSync(`${dir}/resolution`, 'more edits');
+  mkdirSync(`${dir}/tools`);
+  const run = runMark('OS-1', 2), file = `${dir}/checks`;
+  const check = (stage, action, expected) => {
+    writeFileSync(`${dir}/tools/check`, `#!/bin/sh
+echo 'test slots: per stage'
+echo 'waiting for test slots: 0/10 free, need 1 (stage: example)'
+${action}
+`, { mode: 0o755 });
+    const result = spawnSync(process.execPath, [`${process.cwd()}/scripts/check-log.mjs`, '--wait-memory', 'timeout', '0.2', 'tools/check', stage], {
+      cwd: dir, timeout: 5000, encoding: 'utf8', env: { ...process.env, BATON_MEMORY_CONFIG: '{"minRamPct":0,"highSwapMinRamPct":0}',
+        TMPDIR: dir, BATON_RUN: run, BATON_CHECK_FILE: file },
+    });
+    assert.equal(result.status, expected, result.stderr);
+    return result.stdout;
+  };
+  const first = check('changed', 'exec sleep 5', 124);
+  assert.match(first, /baton-check: test slot retry recorded/);
+  const log = first.match(/Log: (.+)/)[1];
+  const second = check('--stage=some tests', 'exec sleep 5', 124);
+  assert.match(second, /baton-check: test slot retry recorded/);
+  const worker = { name: 'worker-heavy', provider: 'codex' };
+  const r = { wt: dir, agent: worker.name, provider: worker.provider, total: 2, session: 'thread', n: 2, from: 0, pos: 81, checkFile: file };
+  const queued = finishedRun('OS-1', r, readCheckRecords(file), 100);
+  const resumed = JSON.parse(JSON.stringify(queued));
+  assert.equal(resumed.retry.checks.length, 2);
+  assert.equal(resumed.wt, dir);
+  assert.equal(resumed.pos, 81);
+  assert.equal(resumed.from, undefined);
+  assert.equal(resumed.checkFile, undefined);
+  assert.deepEqual(runSession(resumed, worker), { session: 'thread' });
+  assert.equal(git('show', ':resolution'), 'staged');
+  assert.equal(readFileSync(`${resumed.wt}/resolution`, 'utf8'), 'more edits');
+  const prompt = runPrompt(worker, {}, issue('OS-1'), false, null, null, [], 'Staged merge', resumed.retry);
+  assert.ok(prompt.includes(log));
+  assert.match(prompt, /Staged merge/);
+  assert.match(prompt, /baton-check --wait-memory timeout 1 tools\/check '--stage=some tests'/);
+  assert.doesNotMatch(check('changed', 'echo "▶ tests"; exec sleep 5', 124), /retry recorded/);
+  assert.doesNotMatch(check('--stage=some tests', 'echo "FAIL: assertion"; exit 1', 1), /retry recorded/);
+  assert.doesNotMatch(check('passed', 'exit 0', 0), /retry recorded/);
+  assert.doesNotMatch(check('early exit', 'exit 124', 124), /retry recorded/);
+  assert.match(readFileSync(log, 'utf8'), /waiting for test slots/);
+  const failed = finishedRun('OS-1', r, readCheckRecords(file), 100);
+  assert.equal(failed.retry, undefined);
+  assert.equal(runStep(false, null, failed.n, 2), 'stuck');
+});
+
+test('slot retries release capacity, retain the footprint and resume after a delay even at maxRuns', () => {
+  const active = { ...issue('OS-1', { fp: 'src/' }), status: 'in_progress' };
+  const other = { ...issue('OS-2', { fp: 'lib/' }), status: 'in_progress' };
+  const check = { args: ['changed'], memory: true, seconds: 600, log: '/tmp/check.log' };
+  let r = { agent: 'worker', total: 0, n: 2 };
+  for (let total = 1; total <= 5; total++) {
+    const now = total * 1_000_000;
+    const event = JSON.stringify({ ...check, run: runMark('OS-1', total) });
+    r = finishedRun('OS-1', { ...r, total, n: r.n + 1 }, event, now);
+    assert.equal(r.n, 2);
+    const runs = { 'OS-1': r };
+    assert.equal(slots([active], 1, runs), 1);
+    assert.equal(whyNot(issue('OS-3', { fp: 'src/f' }), [active], () => 'done'), 'footprint overlaps OS-1');
+    const step = (elapsed, issues) => runStep(false, null, r.n, 3, { at: r.retry.at, now: now + elapsed, room: slots(issues, 1, runs) });
+    assert.equal(step(299_999, [active]), null);
+    assert.equal(step(300_000, [active, other]), null);
+    assert.equal(step(300_000, [active]), 'start');
+  }
+  const prompt = runPrompt({ name: 'worker' }, {}, active, false, null, null, [], '', r.retry);
+  assert.match(prompt, /baton-check --wait-memory timeout 1200 tools\/check 'changed'/);
+  const stale = JSON.stringify({ ...check, run: runMark('OS-1', 5) });
+  for (const text of [stale, JSON.stringify({ ...check, run: runMark('OS-2', 6) }), 'waiting for test slots: 0/12 free, need 1', '']) {
+    const next = finishedRun('OS-1', { ...r, total: 6, n: 3 }, text, 0);
+    assert.equal(next.retry, undefined);
+    assert.equal(runStep(false, null, next.n, 3), 'stuck');
+  }
+});
+
+test('a slot wait cannot override a manual stop, spec or QA hold, assignment or blocker', () => {
+  const active = { ...issue('OS-1'), status: 'in_progress' }, statusOf = () => 'in_progress';
+  const r = { agent: 'worker', provider: 'codex' }, profiles = { agents: [{ name: 'worker', provider: 'codex' }] };
+  const keep = (i) => keepRetry(i, r, profiles, statusOf);
+  assert.equal(keep(active), true);
+  assert.equal(keep({ ...active, status: 'in_review' }), false);
+  assert.equal(keep({ ...active, agent: 'worker-heavy' }), false);
+  assert.equal(keep({ ...active, properties: { 'advisor-request': '10' } }), false);
+  for (const hold of [{ labels: ['needs-human'] }, { labels: ['gate:spec', 'needs-human'] }, { labels: ['qa', 'needs-human'] },
+    { needs_human: true }, { assignees: [{ username: 'qa' }] }, { blockedBy: ['OS-9'] }]) {
+    const i = { ...active, ...hold };
+    assert.equal(keep(i), false);
+    assert.equal(runStep(false, whyNot(i, [], statusOf), 2, 3, { at: 1, now: 2, room: 1 }), 'park');
+  }
+});
+
+test('a completed check clears only its own wait and a quota cutoff discounts the same run once', () => {
+  const run = runMark('OS-1', 4), r = { n: 2, total: 4 };
+  const first = { run, args: ['changed'], seconds: 520, log: '/tmp/first.log' };
+  const second = { run, args: ['release', '--stage=inventory'], seconds: 2400, log: '/tmp/second.log' };
+  const records = [first, second, { ...first, seconds: 1000, log: null }].map((e) => JSON.stringify(e)).join('\n');
+  const next = finishedRun('OS-1', r, records, 1234, true);
+  assert.equal(next.n, 1);
+  assert.deepEqual(next.retry.checks, [second]);
+  const prompt = runPrompt({ name: 'worker' }, {}, issue('OS-1'), false, null, null, [], '', next.retry);
+  assert.match(prompt, /baton-check timeout 3600 tools\/check 'release' '--stage=inventory'/);
+  assert.doesNotMatch(prompt, /first\.log/);
 });
 
 test('Codex planning captures JSON usage and writes the final answer separately', () => {
@@ -868,6 +993,7 @@ test('worker prompts limit context and offer a one-way hand-off even across prov
       assert.match(result, /Write project and agent instructions in English\. Write every new Lific issue title and description in Russian/);
       assert.match(result, /baton-check timeout 1200 npm test/);
       assert.match(result, /Haxe builds.*baton-check --wait-memory/);
+      assert.match(result, /test slot retry recorded.*valid run ending.*needs-human.*gate:spec and human QA/);
       assert.match(result, /baton-context save.*Markdown on stdin/);
       assert.match(result, /After context compaction, use `baton-context show`/);
       assert.match(result, /Worker checkpoint.*\nThe renderer probe already passed/);

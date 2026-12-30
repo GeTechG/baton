@@ -10,8 +10,9 @@ Write project and agent instructions in English. New Lific issue titles and desc
 including follow-up issues, defect reports and issues filed by the milestone. Preserve commands, paths, identifiers,
 stage names and quoted output as written.
 
-- **Waves:** humans file issues as `todo`. Up to `maxWave` (default 5) issues are in work (`active`) at once; while
-  fewer are, baton asks the orchestrator to fill the free slots: one model call that sees the first `maxWave` (in the
+- **Waves:** humans file issues as `todo`. Up to `maxWave` (default 5) workers run at once. An `active` issue waiting
+  to retry a check keeps its footprint but frees its worker slot. When slots are free, baton asks the orchestrator
+  to fill them. One model call sees the first `maxWave` (in the
   board's manual order: higher = first) not yet started `todo` issues and every parked one that pass the hard gates
   below (so none overlaps an issue in work), with the not yet started ones taken greedily: one whose footprint overlaps
   an issue already taken into that window is skipped (it stays first in line for the next wave), with their descriptions, footprints, blockers (each with its status: all closed, baton checked) and people's latest comments,
@@ -335,6 +336,21 @@ the OS temporary directory, prints the path and a bounded excerpt, and returns t
 any command and arguments. Put `timeout` inside `baton-check` so the wrapper can report the timed-out check's exit
 status and output. Use `rg -n -m 8 -M 320 --max-columns-preview 'pattern' <log>` and focused line ranges to inspect failures. Project checks and
 their pass criteria still apply.
+
+For `baton-check [--wait-memory] timeout 600 tools/check changed` and other `tools/check` arguments, the wrapper
+can recognize a timeout in the initial test slot queue. It checks that the deadline elapsed, the exit status is 124
+and the full log shows the `test slots:` announcement followed only by `waiting for test slots: N/M free, need K`
+reports. It checks logs up to 1 MiB. A stage that started, a test failure, an exit code alone or a tracker comment
+cannot trigger a retry. The wrapper records the check and log path in a private file for the current worker run.
+Separate checks can wait in parallel. A later result for the same check replaces its earlier wait.
+
+When the wrapper prints `baton-check: test slot retry recorded`, save a checkpoint and end the turn with the issue
+still active. Keep the index and working tree intact. Leave the project queue enabled and leave `needs-human` off
+for this wait. Baton saves the retry in `state/runs.json` and releases the worker slot. After five minutes and
+once a slot is free, it resumes the same worker in the same worktree and session with the previous log paths.
+The prompt asks the worker to retry each unfinished command through the normal queue with twice the timeout,
+up to one hour (a longer original timeout is kept), then continue the issue. Each confirmed wait is exempt from
+`maxRuns`. Manual stops, `gate:spec`, human QA, blockers and hand-offs keep their usual effect.
 
 Use `baton-check --wait-memory timeout 1200 haxe build.hxml` for a Haxe build, or pass another memory-intensive command.
 Before starting the command, the wrapper checks Linux `MemAvailable` and swap usage from `/proc/meminfo`. It waits when
