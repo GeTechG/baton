@@ -114,7 +114,7 @@ stage names and quoted output as written.
      }
    }
    ```
-   Optional: `provider`, `orchestrator`, `agents`, `maxWave`, `maxRuns`, `waveRetrySec`, `stateDir`, `tickSec`, `humanLabel`, `freshLabel`, `landLabel`, `notify.ntfy` (topic URL), `agent.user`, `agent.cmd`,
+   Optional: `provider`, `orchestrator`, `agents`, `maxWave`, `maxRuns`, `waveRetrySec`, `stateDir`, `tickSec`, `humanLabel`, `freshLabel`, `landLabel`, `notify.ntfy` (topic URL), `agent.user`, `agent.cmd`, `memory`,
    `herdr` (`true`, or `{ "workspace": "baton-agents" }`: the label of the workspace the tabs go to, in the default Herdr session, which must be running).
 4. `scripts/up.sh` (or, with `.env` exported, `npm start` / `node baton.mjs --once` for one tick). State and `bridge.log` go to `state/`.
 
@@ -335,6 +335,19 @@ the OS temporary directory, prints the path and a bounded excerpt, and returns t
 any command and arguments. Put `timeout` inside `baton-check` so the wrapper can report the timed-out check's exit
 status and output. Use `rg -n -m 8 -M 320 --max-columns-preview 'pattern' <log>` and focused line ranges to inspect failures. Project checks and
 their pass criteria still apply.
+
+Use `baton-check --wait-memory timeout 1200 haxe build.hxml` for a Haxe build, or pass another memory-intensive command.
+Before starting the command, the wrapper checks Linux `MemAvailable` and swap usage from `/proc/meminfo`. It waits when
+available RAM is below 10% of total RAM, or when it is below 20% and swap is at least 90% used. It reports the reason,
+checks again every five seconds, and starts the command as soon as the readings permit it. The command's `timeout`
+starts after this wait. If the initial readings are unavailable, the wrapper reports that and starts the command.
+Once waiting, it requires a valid reading to start.
+
+To tune the thresholds for flagged checks, set any of these percentage values in `config.json`:
+
+```json
+"memory": { "minRamPct": 10, "highSwapMinRamPct": 20, "highSwapUsedPct": 90 }
+```
 
 Use the project's code navigation rules first. Group known lookups and read nearby relevant ranges in one tool call
 where those rules allow it. With Serena, use symbol locations or an outline to locate a group of methods, and use

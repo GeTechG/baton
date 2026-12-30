@@ -128,7 +128,9 @@ comments before handing off or closing the issue. Your own comments get a hidden
 ## Keeping worker context focused
 
 Run noisy checks with `baton-check timeout 1200 npm test` or the project's equivalent. The wrapper prints the log path,
-exit status and a short excerpt. Read targeted matches and surrounding lines from the saved log. Follow the project's
+exit status and a short excerpt. For Haxe builds and other memory-intensive checks, use `baton-check --wait-memory`,
+for example `baton-check --wait-memory timeout 1200 haxe build.hxml`, to wait for enough memory before the command starts.
+Read targeted matches and surrounding lines from the saved log. Follow the project's
 code lookup rules. Start from the footprint and named symbols, group known lookups, and read adjacent relevant ranges
 together where the project allows it. For a landing failure, start with the stage named in the Bridge comment.
 

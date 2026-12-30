@@ -529,6 +529,7 @@ const consultPolicy = 'If a consequential technical decision within the current 
   'and the relevant files or symbols. Set `lific issue update <KEY> --set advisor-request=<COMMENT-ID>` with the new comment ID and end your turn. ' +
   'Baton returns you to this session after the consultation. Keep ownership of implementation and verification. Do not repeat a question already answered.';
 const contextPolicy = 'Use `baton-check <command> [args...]` for noisy builds and tests, e.g. `baton-check timeout 1200 npm test`. ' +
+  'For Haxe builds and other memory-intensive checks, use `baton-check --wait-memory <command> [args...]` so the command waits for enough memory before it starts. ' +
   'It saves stdout and stderr to a file, prints an excerpt, and returns the command exit status. On failure, search the saved log for the failing check or error with `rg -n -m 8 -M 320 --max-columns-preview`, then read a small line range around the match. Reuse that log for diagnosis. ' +
   'During implementation, choose the smallest check that can verify the current change. Before hand-off, follow the project\'s required checks. If the landing gate returns the issue, start from the named failing stage and its saved output. ' +
   'Use the project\'s code lookup rules. Start from the footprint and named symbols. Where permitted, find known names together, then read nearby needed ranges in one tool call. ' +
@@ -1268,7 +1269,8 @@ function agentBin() {
   mkdirSync(`${DIR}/bin`, { recursive: true });
   writeFileSync(`${DIR}/bin/lific.cjs`, lificWrapper(process.execPath, CFG.lific.bin)); chmodSync(`${DIR}/bin/lific.cjs`, 0o755);
   rmSync(`${DIR}/bin/lific`, { force: true }); symlinkSync('lific.cjs', `${DIR}/bin/lific`);
-  writeFileSync(`${DIR}/bin/baton-check`, `#!/bin/sh\nexec ${shellArg(process.execPath)} ${shellArg(`${ROOT}/scripts/check-log.mjs`)} "$@"\n`, { mode: 0o755 });
+  const memoryConfig = shellArg(JSON.stringify(CFG.memory ?? {}));
+  writeFileSync(`${DIR}/bin/baton-check`, `#!/bin/sh\nBATON_MEMORY_CONFIG=${memoryConfig} exec ${shellArg(process.execPath)} ${shellArg(`${ROOT}/scripts/check-log.mjs`)} "$@"\n`, { mode: 0o755 });
   writeFileSync(`${DIR}/bin/baton-context`, `#!/bin/sh\nexec ${shellArg(process.execPath)} ${shellArg(`${ROOT}/scripts/worker-context.mjs`)} "$@"\n`, { mode: 0o755 });
   writeFileSync(`${DIR}/bin/baton-inbox.cjs`, inboxHook(process.execPath)); chmodSync(`${DIR}/bin/baton-inbox.cjs`, 0o755);
   // Open /hooks under the same session flags as a worker so Codex can remember trust for just these handlers.

@@ -6,7 +6,7 @@ import { list, overlaps, meta, whyNot, clashes, landDefer, notifyStep, repoMap, 
 import { landMergePreflight } from './baton.mjs';
 import { advisorRequest, agentProfiles, consulting, consultation, issueAgent, providerFor, runPrompt, runSession } from './baton.mjs';
 import { codexUsage, jsonLines, usageSummary, weeklyQuota } from './usage.mjs';
-import { checkPreview } from './scripts/check-log.mjs';
+import { checkPreview, memoryStep, parseMeminfo } from './scripts/check-log.mjs';
 import { checkpointText } from './scripts/worker-context.mjs';
 
 const issue = (key, props = {}, labels = [], project_id = 'app') => meta({ identifier: key, project_id, labels, status: 'todo',
@@ -239,7 +239,7 @@ test('Codex worker variants set Standard speed, bounded context and matching sub
   const advisor = JSON.parse(readFileSync('agents/advisor.json', 'utf8'));
   const profiles = team(agentProfiles([worker, advisor], 'codex'));
   assert.deepEqual(profiles.agents.map((a) => [a.name, a.model, a.codexEffort]), [
-    ['worker', 'gpt-6.2-sol', 'medium'], ['worker-focused', 'gpt-6.2-sol', 'xhigh'], ['worker-heavy', 'gpt-6.3-astra', 'medium'],
+    ['worker', 'gpt-6.2-sol', 'medium'], ['worker-focused', 'gpt-6.2-sol', 'xhigh'], ['worker-heavy', 'gpt-6.3-astra', 'xhigh'],
   ]);
   const thresholds = { worker: 160000, 'worker-focused': 200000, 'worker-heavy': 240000 };
   for (const a of profiles.agents) for (const first of [true, false]) {
@@ -282,7 +282,7 @@ test('Claude and Antigravity resolve all worker tiers with their own CLI options
   }
   const agy = team(agentProfiles([worker, advisor], 'agy'));
   assert.deepEqual(agy.agents.map((a) => [a.name, a.model]), [
-    ['worker', 'gemini-4-hydrogen-high'], ['worker-focused', 'gemini-4-neon-medium'], ['worker-heavy', 'gemini-4-neon-xhigh'],
+    ['worker', 'gemini-4-neon-high'], ['worker-focused', 'gemini-4-neon-xhigh'], ['worker-heavy', 'gemini-4-neon-xhigh'],
   ]);
   for (const a of agy.agents) for (const first of [true, false]) {
     const argv = runCommand(a, 'session', first, hooks, 'prompt');
@@ -304,6 +304,33 @@ test('checks display a bounded, clean excerpt even for a huge line', () => {
   }
   assert.equal(checkPreview(Buffer.from('one\r\ntwo\n'), false, true), 'one\ntwo');
   assert.equal(checkPreview(Buffer.from(''), false, false), '');
+});
+
+test('memory: read available RAM and free swap from Linux meminfo in KiB', () => {
+  const ram = 'MemTotal:       32768000 kB\nMemFree:          120000 kB\nMemAvailable:    6500000 kB\n';
+  const swap = 'SwapTotal:      12000000 kB\nSwapFree:        1000000 kB\n';
+  assert.deepEqual(parseMeminfo(ram + swap), { ramKiB: 32768000, availableKiB: 6500000, swapKiB: 12000000, freeSwapKiB: 1000000 });
+  assert.deepEqual(parseMeminfo(ram + 'SwapTotal: 0 kB\nSwapFree: 0 kB\n'),
+    { ramKiB: 32768000, availableKiB: 6500000, swapKiB: 0, freeSwapKiB: 0 });
+  assert.deepEqual(parseMeminfo(ram + swap.replace('1000000', '0')), { ramKiB: 32768000, availableKiB: 6500000, swapKiB: 12000000, freeSwapKiB: 0 });
+  assert.equal(parseMeminfo(undefined), null);
+  assert.equal(parseMeminfo(ram), null);
+  assert.equal(parseMeminfo(ram + swap.replace('1000000', '13000000')), null);
+});
+
+test('memory: heavy checks wait for RAM and swap to recover', () => {
+  const sample = (availableKiB, freeSwapKiB, swapKiB = 1000) => ({ ramKiB: 1000, availableKiB, swapKiB, freeSwapKiB });
+  assert.deepEqual(memoryStep(sample(99, 1000)), { waiting: true, reason: 'low available RAM' });
+  assert.equal(memoryStep(sample(100, 101)).waiting, false);
+  assert.deepEqual(memoryStep(sample(199, 100)), { waiting: true, reason: 'low available RAM and high swap usage' });
+  assert.equal(memoryStep(sample(200, 100), {}, true).waiting, false);
+  assert.equal(memoryStep(sample(199, 101), {}, true).waiting, false);
+  assert.equal(memoryStep(sample(150, 0, 0)).waiting, false);
+  assert.equal(memoryStep(sample(99, 0, 0)).waiting, true);
+  assert.equal(memoryStep(sample(120, 1000), { minRamPct: 15 }).waiting, true);
+  assert.equal(memoryStep(sample(250, 150), { highSwapMinRamPct: 30, highSwapUsedPct: 85 }).waiting, true);
+  assert.deepEqual(memoryStep(null), { waiting: false, reason: 'memory metrics unavailable' });
+  assert.deepEqual(memoryStep(null, {}, true), { waiting: true, reason: 'memory metrics unavailable' });
 });
 
 test('baton-check preserves argv, exit status and both streams in a private log', async (t) => {
@@ -840,6 +867,7 @@ test('worker prompts limit context and offer a one-way hand-off even across prov
       const result = runPrompt(focused, {}, i, first, undefined, undefined, [focused, heavy], 'The renderer probe already passed.\n');
       assert.match(result, /Write project and agent instructions in English\. Write every new Lific issue title and description in Russian/);
       assert.match(result, /baton-check timeout 1200 npm test/);
+      assert.match(result, /Haxe builds.*baton-check --wait-memory/);
       assert.match(result, /baton-context save.*Markdown on stdin/);
       assert.match(result, /After context compaction, use `baton-context show`/);
       assert.match(result, /Worker checkpoint.*\nThe renderer probe already passed/);
