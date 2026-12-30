@@ -1,5 +1,5 @@
 import { spawn } from 'node:child_process';
-import { closeSync, fstatSync, mkdtempSync, openSync, readFileSync, readSync } from 'node:fs';
+import { appendFileSync, closeSync, constants as fs, existsSync, fstatSync, mkdtempSync, openSync, readFileSync, readSync } from 'node:fs';
 import { constants, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setTimeout } from 'node:timers/promises';
@@ -7,6 +7,7 @@ import { fileURLToPath } from 'node:url';
 import { stripVTControlCharacters } from 'node:util';
 
 const previewBytes = 4096;
+const maxQueueBytes = 1024 * 1024;
 
 export function checkPreview(output, clipped, success) {
   const text = stripVTControlCharacters(output.toString('utf8')).replace(/\r\n?/g, '\n').trimEnd();
@@ -14,6 +15,44 @@ export function checkPreview(output, clipped, success) {
   const lines = text.split('\n').slice(success ? -6 : -24).join('\n');
   const preview = lines.slice(success ? -1000 : -3000);
   return `${clipped || preview.length < text.length ? '… earlier output in log\n' : ''}${preview}`;
+}
+
+// tools/check announces its queue before the first stage. A wait line can survive in
+// the tail long after a stage started, so require the whole queue section to be waits.
+export function slotTimeout(status, output) {
+  if (status !== 124) return false;
+  const lines = stripVTControlCharacters(output).split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
+  const at = lines.findIndex((s) => s.startsWith('test slots: '));
+  return at >= 0 && at + 1 < lines.length &&
+    !lines.slice(0, at).some((s, i) => /^(FAIL:|✖|not ok\b)/.test(s) || (s.startsWith('▶') && !lines[i + 1].startsWith('⊘ skipped'))) &&
+    lines.slice(at + 1).every((s) => /^waiting for test slots: \d+\/\d+ free, need [1-9]\d*\b/.test(s));
+}
+
+// A batch of parallel checks can exceed the worker checkpoint's text limit.
+export function readCheckRecords(path) {
+  const fd = openSync(path, fs.O_RDONLY | fs.O_NOFOLLOW | fs.O_NONBLOCK);
+  try {
+    const stat = fstatSync(fd);
+    return stat.isFile() && stat.size <= maxQueueBytes ? readFileSync(fd, 'utf8') : '';
+  } finally { closeSync(fd); }
+}
+
+function recordCheck(command, args, memory, status, elapsed, fd, size, file) {
+  const { BATON_CHECK_FILE: path, BATON_RUN: run } = process.env;
+  if (!path || !run || command !== 'timeout' || !/^(\.\/)?tools\/check$/.test(args[1])) return;
+  const duration = /^(\d+(?:\.\d+)?)([smhd]?)$/.exec(args[0]);
+  if (!duration) return;
+  const seconds = Number(duration[1]) * ({ m: 60, h: 3600, d: 86400 }[duration[2]] ?? 1);
+  let log = null;
+  if (status === 124 && seconds > 0 && elapsed >= seconds * 1000 && size <= maxQueueBytes) {
+    const buf = Buffer.alloc(size);
+    if (readSync(fd, buf, 0, size, 0) === size && slotTimeout(status, buf.toString('utf8'))) log = file;
+  }
+  // Parallel checks share one run. A later result for the same check supersedes a wait.
+  if (!log && !existsSync(path)) return;
+  const event = { run, args: args.slice(2), memory, seconds, log };
+  appendFileSync(path, JSON.stringify(event) + '\n', { mode: 0o600, flag: fs.O_APPEND | fs.O_CREAT | fs.O_WRONLY | fs.O_NOFOLLOW | fs.O_NONBLOCK });
+  if (log) console.log('baton-check: test slot retry recorded');
 }
 
 export function parseMeminfo(text = '') {
@@ -70,7 +109,8 @@ async function runCheck(argv) {
   console.log(`Log: ${file}`);
   try {
     let launchError;
-    const child = spawn(command, args, { stdio: ['inherit', fd, fd] });
+    const start = performance.now();
+    const child = spawn(command, args, { stdio: ['inherit', fd, fd], env: { ...process.env, BATON_CHECK_FILE: undefined } });
     const [code, signal] = await new Promise((resolve) => {
       child.on('error', (error) => { launchError = error; });
       child.on('close', (...result) => resolve(result));
@@ -82,6 +122,8 @@ async function runCheck(argv) {
     const preview = checkPreview(buffer.subarray(0, count), size > buffer.length, status === 0);
     console.log(`Exit status: ${status}${signal ? ` (${signal})` : ''}`);
     if (preview) console.log(preview);
+    try { recordCheck(command, args, wait, status, performance.now() - start, fd, size, file); }
+    catch (e) { console.error(`baton-check: could not record check: ${e.message}`); }
     return status;
   } finally {
     closeSync(fd);

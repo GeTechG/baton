@@ -80,7 +80,8 @@ fighting the scheduler.
 
 ## How an issue becomes ready
 
-baton keeps up to a few issues (`maxWave`) in work at once. Whenever a slot is free, its orchestrator (one
+baton runs up to `maxWave` workers at once. An active issue waiting to retry a check keeps its footprint and releases
+its worker slot. Whenever a slot is free, its orchestrator (one
 model call) reads the waiting issues with people's latest comments on them, the agents' descriptions and each repo's `AGENTS.md`, and picks which issues start
 now and which agent takes each. An issue can be picked only when all of these hold:
 
@@ -133,6 +134,15 @@ for example `baton-check --wait-memory timeout 1200 haxe build.hxml`, to wait fo
 Read targeted matches and surrounding lines from the saved log. Follow the project's
 code lookup rules. Start from the footprint and named symbols, group known lookups, and read adjacent relevant ranges
 together where the project allows it. For a landing failure, start with the stage named in the Bridge comment.
+
+For a queued project check, use `baton-check --wait-memory timeout 600 tools/check changed` or the corresponding
+`tools/check` arguments and time limit. If the wrapper prints `baton-check: test slot retry recorded`, save the
+unfinished checks and log paths with `baton-context save`. Keep the worktree and index intact and end the turn
+with the issue active. This is a valid run ending. Do not add `needs-human` for this wait or bypass the queue.
+After at least five minutes, baton resumes the worker when a slot is free. Check the issue for new instructions,
+run the pending checks with the bounded timeouts in the prompt and continue normally. A confirmed wait does
+not count toward `maxRuns`. Treat exit 124 alone, timeouts after tests start and test failures normally.
+Respect manual stops, `gate:spec` and human QA throughout.
 
 For long work, use `baton-context save` with a short Markdown note on stdin after a phase of work and before a consultation
 or hand-off. Record the objective, findings with file and symbol references, changed files, verification and log paths,

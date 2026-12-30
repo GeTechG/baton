@@ -23,8 +23,9 @@ import { appendFileSync, chmodSync, closeSync, existsSync, mkdirSync, mkdtempSyn
 import { homedir, tmpdir } from 'node:os';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { readCheckRecords } from './scripts/check-log.mjs';
 import { readCheckpoint } from './scripts/worker-context.mjs';
-import { appendUsage, codexUsage } from './usage.mjs';
+import { appendUsage, codexUsage, jsonLines } from './usage.mjs';
 import { plain, say } from './watch.mjs';
 
 // Relative paths in the config (lific.bin, stateDir, agents, path, worktrees) resolve against the baton checkout.
@@ -104,9 +105,29 @@ export function tail(buf, pos) {
   const end = buf.lastIndexOf('\n') + 1;
   return end <= pos ? { pos, out: [] } : { pos: end, out: buf.subarray(pos, end).toString('utf8').split('\n').flatMap(say).map(plain) };
 }
-// An in_progress issue: null = its agent is still running | 'park' it (waits on a blocker or a human) | 'start' the
+// An in_progress issue: null = running or waiting to retry | 'park' it (waits on a blocker or a human) | 'start' the
 // next run | 'stuck' = max runs of one agent in a row ended with nothing to show, so a human has to look.
-export const runStep = (alive, why, n, max = CFG.maxRuns) => (alive ? null : why ? 'park' : n >= max ? 'stuck' : 'start');
+export function runStep(alive, why, n, max = CFG.maxRuns, retry) {
+  if (alive) return null;
+  if (why) return 'park';
+  if (retry) return retry.now >= retry.at && retry.room > 0 ? 'start' : null;
+  return n >= max ? 'stuck' : 'start';
+}
+// Consume only this run's wrapper records. A later completion supersedes the same
+// check even if its timeout changed. Other checks may have been running in parallel.
+export function finishedRun(key, r, records, now, limited = false) {
+  const { from, usage, checkFile, retry, ...next } = r;
+  const pending = new Map();
+  for (const e of jsonLines(records)) {
+    if (e?.run !== runMark(key, r.total) || !Array.isArray(e.args) || !e.args.every((x) => typeof x === 'string')) continue;
+    const id = JSON.stringify(e.args);
+    if (!e.log) pending.delete(id);
+    else if (typeof e.log === 'string' && Number.isFinite(e.seconds) && e.seconds > 0) pending.set(id, e);
+  }
+  if (pending.size) next.retry = { at: now + 5 * 60_000, checks: [...pending.values()] };
+  if (limited || next.retry) next.n = Math.max(0, r.n - 1);
+  return next;
+}
 // Codex prints local time, with an English month and ordinal day only for a reset on a different date.
 function codexReset(message, now) {
   const m = /try again at (?:(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) (\d{1,2})(?:st|nd|rd|th), (\d{4}) )?(1[0-2]|[1-9]):([0-5]\d) (AM|PM)\.?$/i.exec(message.trim());
@@ -336,8 +357,9 @@ export function offer(todo, ok, parked, max = CFG.maxWave) {
   for (const i of todo) if ((parked(i) ? ok(i, []) : n < max && ok(i, res) && ++n)) res.push(i);
   return [...res.filter(parked), ...res.filter((i) => !parked(i))];
 }
-// Free slots: cfg.maxWave issues may be in work (in_progress) at once.
-export const slots = (issues, max = CFG.maxWave) => max - issues.filter((i) => i.status === 'in_progress').length;
+// A delayed check keeps its active issue and footprint, but releases the worker slot.
+export const slots = (issues, max = CFG.maxWave, runs = {}) =>
+  max - issues.filter((i) => i.status === 'in_progress' && !runs[i.identifier]?.retry).length;
 // One WAITING issue as the orchestrator sees it (r = its run, if it was started before). Its blockers come with their
 // status: a description that still says "waits for X" must not outweigh the tracker. i.shares: the issues in work or
 // waiting its footprint overlaps (a project with `overlap` only).
@@ -361,6 +383,8 @@ export function issueAgent(i, r, { agents, advisor }) {
   return isWorker(name) && advisorRequest(i) ? { name: 'advisor', agent: advisor }
     : { name, agent: agents.find((a) => a.name === name) };
 }
+export const keepRetry = (i, r, profiles, statusOf) => i?.status === 'in_progress' &&
+  sameAssignment(r, issueAgent(i, r, profiles).agent, i) && !whyNot(i, [], statusOf);
 // Orchestrator reply, one `KEY agent-name` per line -> [{ key, agent }]; unknown keys/agents, repeats and prose are dropped.
 export function picks(out, keys, agents) {
   const res = [];
@@ -538,7 +562,18 @@ const contextPolicy = 'Use `baton-check <command> [args...]` for noisy builds an
   'For long work, replace the issue checkpoint with `baton-context save` (Markdown on stdin) after each completed investigation or implementation phase, and before a consultation or hand-off. ' +
   'Record the current objective, findings with paths and symbols, failed approaches worth remembering, changed files, last check with its log path, and next step. Keep the whole note under 6,000 bytes. ' +
   'After context compaction, use `baton-context show` before exploring again. Use the recorded conclusions, and check the exact lines when a file changed or the next edit needs them.';
-export function runPrompt(a, p, i, first, request, consulted, agents = [], checkpoint = '') {
+const retryPolicy = 'When baton-check itself prints "baton-check: test slot retry recorded", account for any other checks in flight, save a checkpoint with the pending checks and logs, ' +
+  'leave the issue active and the index intact, and end the run. This is a valid run ending. Do not retry immediately, bypass the queue or add needs-human for this wait. ' +
+  'Baton will resume you after a delay. Keep manual stops, gate:spec and human QA in force. Handle other failures and timeouts normally.';
+function retryPrompt(retry) {
+  return 'Check the current issue and any human instructions first. Retry the unfinished checks in the existing worktree through the project queue ' +
+    'with the bounded timeouts below, then continue the normal workflow. Each command follows its previous log path.\n' +
+    retry.checks.map(({ memory, seconds, args, log }) => {
+      const budget = Math.max(seconds, Math.min(3600, Math.ceil(seconds * 2)));
+      return `${log}\nbaton-check ${memory ? '--wait-memory ' : ''}timeout ${budget} tools/check ${args.map(shellArg).join(' ')}`;
+    }).join('\n');
+}
+export function runPrompt(a, p, i, first, request, consulted, agents = [], checkpoint = '', retry) {
   const comments = `lific comment list ${i.identifier} --limit 10`;
   const prompt = first ? firstPrompt(a, p, i) : `Continue issue ${i.identifier}: check its labels and read new comments with \`${comments}\`. Page back with \`--offset\` when needed to reach the last comment you saw.`;
   if (a.name === 'advisor') return `${prompt}\n\n${languagePolicy}\n\nConsultation request (Lific comment ${request.id}):\n\n${request.content}\n\n` +
@@ -549,8 +584,9 @@ export function runPrompt(a, p, i, first, request, consulted, agents = [], check
   const escalation = canEscalate ? 'If a focused attempt leaves hard diagnosis or implementation blocked and the project allows this hand-off, ' +
     'leave a brief on the issue with the worktree state, evidence, last check and log path, and next step. Then use ' +
     `\`lific issue update ${i.identifier} --set agent=worker-heavy\` and stop. For a single decision you can implement yourself, use the advisor.` : '';
-  return [prompt, languagePolicy, footprintPolicy(p), reportPolicy, contextPolicy,
+  return [prompt, languagePolicy, footprintPolicy(p), reportPolicy, contextPolicy, retryPolicy,
     ...(checkpoint.trim() ? [`Worker checkpoint (working notes, verify against the current issue and files):\n${checkpoint.trimEnd()}`] : []),
+    ...(retry ? [retryPrompt(retry)] : []),
     ...(isWorker(a.name) ? [consultPolicy] : []),
     ...[delegation, escalation].filter(Boolean),
     ...(consulted ? [`Read the advice marked \`${adviceMark(consulted)}\` or the Bridge comment about this request in Lific, then continue your work.`] : []),
@@ -761,7 +797,8 @@ function start(p, i, runs, a, agents, request) {
   const contextFile = contextDir ? `${contextDir}/checkpoint.md` : undefined;
   if (contextDir) mkdirSync(contextDir, { recursive: true, mode: 0o700 });
   const checkpoint = contextFile ? try_(() => readCheckpoint(contextFile)) ?? '' : '';
-  const prompt = runPrompt(a, p, i, first, request, consulted, agents, checkpoint);
+  const prompt = runPrompt(a, p, i, first, request, consulted, agents, checkpoint, handed ? null : r.retry);
+  if (contextDir) r.checkFile = `${contextDir}/checks-${randomUUID()}.jsonl`;
   mkdirSync(`${DIR}/logs`, { recursive: true });
   // A new run checks existing comments itself; the inbox is for what comes while it runs (listen()).
   const last = try_(() => tj('comment', 'list', i.identifier, '--limit', '1')); // null: this run hears nothing new
@@ -774,11 +811,11 @@ function start(p, i, runs, a, agents, request) {
   const [bin, ...args] = runCommand(a, r.session, first, HOOKS, prompt + guidance, CFG.agent, contextDir);
   const child = spawn(bin, args, { cwd: r.wt, detached: true, stdio: ['ignore', out, out],
     env: agentEnv(process.env, { LIFIC_URL: CFG.lific.url, PATH: agentPath(`${DIR}/bin`, r.wt, process.env.PATH), BATON_INBOX: inbox(i.identifier),
-      BATON_ISSUE: i.identifier, BATON_RUN: runMark(i.identifier, (r.total ?? 0) + 1), BATON_CONTEXT_FILE: contextFile }) });
+      BATON_ISSUE: i.identifier, BATON_RUN: runMark(i.identifier, (r.total ?? 0) + 1), BATON_CONTEXT_FILE: contextFile, BATON_CHECK_FILE: r.checkFile }) });
   closeSync(out);
   child.on('error', (e) => log(null, 'run failed', i.identifier, e.message));
   if (CFG.herdr) try { watchTab(i.identifier, r); } catch (e) { log('herdr', 'herdr tab failed', e.message.split('\n')[0]); }
-  child.unref(); r.pid = child.pid; r.n++; r.total = (r.total ?? 0) + 1; // n restarts at every hand-off, review or park; total names the run
+  child.unref(); r.pid = child.pid; delete r.retry; r.n++; r.total = (r.total ?? 0) + 1; // n restarts at every hand-off, review or park; total names the run
   saveRuns(runs); // persist right away: a later throw in this tick must not orphan the process
   log(null, 'run', i.identifier, `#${r.total}`, a.name, first ? 'new session' : 'resumed', `pid ${r.pid}`, r.wt);
 }
@@ -877,7 +914,7 @@ function orchestrate(projects, issues, waiting, agents, o, runs, statusOf, room)
   const line = (i) => `- ${i.identifier} [${repo(i)}] ${i.status}${i.agent && !CLOSED.includes(i.status) ? `, held by ${i.agent}` : ''}${i.blockedBy?.length ? `, blocked-by ${i.blockedBy}` : ''}: ${i.title}`;
   const closed = Object.values(projects).flatMap((p) => tj('issue', 'list', '-p', p.key, '--status', 'done', '--limit', '100'))
     .sort((a, b) => a.updated_at.localeCompare(b.updated_at)).slice(-15);
-  const inWork = issues.filter((i) => i.status === 'in_progress').length;
+  const inWork = CFG.maxWave - room;
   const prompt = `You are the orchestrator of a team of coding agents. ${inWork ? `${inWork} task(s) are in work right now (in_progress under Other open tasks)` : 'Nothing is running right now'}; ` +
     `${room} slot(s) are free. Decide which of the WAITING tasks start now, in parallel, at most ${room}, and which agent takes each. ` +
     'Start a task only if it makes sense now: leave out one that logically follows another waiting or unfinished task, or would ' +
@@ -1173,7 +1210,6 @@ function tick() {
   // In progress = an agent holds the issue: keep it running until it closes the issue, sets in_review (waits for a
   // review, not for an agent) or parks on a blocker or a human. Naming another agent in `agent` hands the issue on:
   // the next run is that agent's. A reviewed, handed-on or parked issue starts the count of fruitless runs afresh.
-  for (const i of issues.filter((x) => x.status === 'in_review' && runs[x.identifier]?.n)) { runs[i.identifier].n = 0; saveRuns(runs); }
   // A run the usage limit cut off is not one of them: it does not count, and no agent or wave starts until the limit
   // resets (it is the account's: every other run would hit it too).
   for (const [key, r] of Object.entries(runs).filter(([, x]) => x.from != null && !alive(x))) {
@@ -1181,13 +1217,27 @@ function tick() {
     if (r.provider === 'codex') r.session = codexThread(output, r.session);
     else if (r.provider === 'agy') r.session = agySession(output, r.session);
     const until = limitedUntil(output, Date.now(), !process.env.AGENT_TZ || process.env.AGENT_TZ === process.env.TZ);
-    if (until) { r.n = Math.max(0, r.n - 1); limit = Math.max(limit, until); log(null, 'limit', key, 'run not counted, agents wait until', new Date(limit).toISOString().slice(11, 16), 'UTC'); }
-    delete r.from; delete r.usage; saveRuns(runs);
+    if (until) { limit = Math.max(limit, until); log(null, 'limit', key, 'run not counted, agents wait until', new Date(limit).toISOString().slice(11, 16), 'UTC'); }
+    const records = r.checkFile && try_(() => readCheckRecords(r.checkFile));
+    runs[key] = finishedRun(key, r, records || '', Date.now(), !!until);
+    saveRuns(runs);
+    if (r.checkFile) try_(() => rmSync(r.checkFile, { force: true }));
   }
   const limited = Date.now() < limit;
+  const roomLeft = () => slots(issues, CFG.maxWave, runs);
+  for (const [key, r] of Object.entries(runs)) {
+    const i = byKey[key];
+    if (i?.status === 'in_review' && r.n) { r.n = 0; saveRuns(runs); }
+    if (!r.retry) continue;
+    if (!keepRetry(i, r, profiles, statusOf)) {
+      delete r.retry; saveRuns(runs);
+    } else log(`retry-${key}`, 'check', key, 'waiting for test slots, retry after', new Date(r.retry.at).toISOString());
+  }
   for (const i of issues.filter((x) => x.status === 'in_progress')) {
     const r = runs[i.identifier], { name, agent: a } = issueAgent(i, r, profiles);
-    const why = whyNot(i, [], statusOf) ?? (a ? null : `no agent "${name}"`), step = runStep(alive(r), why, sameAssignment(r, a, i) ? r.n : 0);
+    const why = whyNot(i, [], statusOf) ?? (a ? null : `no agent "${name}"`);
+    const retry = r?.retry && { at: r.retry.at, now: Date.now(), room: roomLeft() };
+    const step = runStep(alive(r), why, sameAssignment(r, a, i) ? r.n : 0, CFG.maxRuns, retry);
     if (step === 'park') {
       if (!a) { comment(i.identifier, `Bridge: this issue names the agent "${name}", which does not exist. Agents: ${agents.map((x) => x.name).join(', ')}.`); relabel(i.identifier, 'add', CFG.humanLabel); }
       t('issue', 'update', i.identifier, '--status=todo'); i.status = 'todo';
@@ -1218,11 +1268,11 @@ function tick() {
   const queueEmpty = milestoneQueueEmpty(Object.values(byKey), projects);
   milestones(projects, (p) => queueEmpty &&
     !landing.has(p.key) && !landable(issues.filter((x) => projects[x.project_id] === p), Infinity, statusOf).length, statusOf);
-  const room = slots(issues);
+  const room = roomLeft();
   if (room <= 0 || limited) return;
   // Asked about every issue once: what an earlier wave did not start stays out until the issues change or a person
   // comments on it, so the next wave gets the ones behind it at once.
-  const same = snapshot(issues) === last.snap, busy = () => issues.some((x) => x.status === 'in_progress');
+  const same = snapshot(issues) === last.snap, busy = () => roomLeft() < CFG.maxWave;
   let refused = stillRefused(last.refused, same, (k) => JSON.stringify(byKey[k].said ??= said(tj('comment', 'list', k))));
   const offering = () => offer(free.filter((x) => x.status === 'todo' && !(x.identifier in refused)), (x, taken) => (x.footprint ??= estimateFootprint(projects[x.project_id], x, o),
     !whyNot(x, [...held, ...taken], statusOf, projects[x.project_id].sharedPaths, projects[x.project_id].overlap)), (x) => runs[x.identifier])
@@ -1234,7 +1284,7 @@ function tick() {
   if (!o) throw new Error(`no orchestrator agent "${CFG.orchestrator ?? 'orchestrator'}" in agents/`);
   const out = orchestrate(projects, issues, waiting, agents, o, runs, statusOf, room), wave = picks(out, waiting.map((i) => i.identifier), agents.map((a) => a.name));
   for (const { key, agent: pickedAgent } of wave) {
-    const i = byKey[key], p = projects[i.project_id], why = slots(issues) <= 0 ? 'no free slot' : whyNot(i, held, statusOf, p.sharedPaths, p.overlap);
+    const i = byKey[key], p = projects[i.project_id], why = roomLeft() <= 0 ? 'no free slot' : whyNot(i, held, statusOf, p.sharedPaths, p.overlap);
     if (why) { log(null, 'wait', key, why); continue; }
     if (freshStep(i, false, 0) === 'on-assign') restartFresh(p, i, runs);
     const consult = consulting(i, runs[key]), agent = consult ? holder(i, runs[key]) : pickedAgent;
