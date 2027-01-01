@@ -53,6 +53,16 @@ function recordCheck(command, args, memory, status, elapsed, fd, size, file) {
   const event = { run, args: args.slice(2), memory, seconds, log };
   appendFileSync(path, JSON.stringify(event) + '\n', { mode: 0o600, flag: fs.O_APPEND | fs.O_CREAT | fs.O_WRONLY | fs.O_NOFOLLOW | fs.O_NONBLOCK });
   if (log) console.log('baton-check: test slot retry recorded');
+  return !!log;
+}
+
+function recordTime(phase, start, end) {
+  const file = process.env.BATON_CHECK_FILE;
+  if (!file || end <= start) return;
+  try {
+    appendFileSync(`${file}.timing`, JSON.stringify({ phase, start, end }) + '\n',
+      { mode: 0o600, flag: fs.O_APPEND | fs.O_CREAT | fs.O_WRONLY | fs.O_NOFOLLOW | fs.O_NONBLOCK });
+  } catch { console.warn('baton-check: could not record timing'); }
 }
 
 export function parseMeminfo(text = '') {
@@ -78,7 +88,7 @@ function readMemory() {
   catch { return null; }
 }
 
-async function waitForMemory(config) {
+async function waitForMemory(config, report) {
   let state = { waiting: false, reason: null };
   for (;;) {
     const sample = readMemory(), next = memoryStep(sample, config, state.waiting);
@@ -88,45 +98,53 @@ async function waitForMemory(config) {
         sample.swapKiB ? `swap ${(100 * (sample.swapKiB - sample.freeSwapKiB) / sample.swapKiB).toFixed(1)}% used` : 'swap disabled',
       ] : [];
       const action = next.waiting ? 'waiting for memory' : 'starting command';
-      console.log(`baton-check: ${[action, next.reason, ...usage].filter(Boolean).join(' | ')}`);
+      report(`baton-check: ${[action, next.reason, ...usage].filter(Boolean).join(' | ')}`);
     }
-    if (!next.waiting) return;
+    if (!next.waiting) return state.waiting;
     state = next;
     await setTimeout(5000);
   }
 }
 
 async function runCheck(argv) {
+  const review = argv[0] === '--review';
+  if (review) argv = argv.slice(1);
   const wait = argv[0] === '--wait-memory';
   const [command, ...args] = wait ? argv.slice(1) : argv;
   if (!command || command === '--help') {
-    console.log('Usage: baton-check [--wait-memory] <command> [args...]');
+    console.log('Usage: baton-check [--review] [--wait-memory] <command> [args...]');
     return command ? 0 : 2;
   }
-  if (wait) await waitForMemory(JSON.parse(process.env.BATON_MEMORY_CONFIG ?? '{}'));
-  const file = join(mkdtempSync(join(tmpdir(), 'baton-check-')), 'output.log');
-  const fd = openSync(file, 'wx+', 0o600);
-  console.log(`Log: ${file}`);
+  const before = Date.now();
+  if (wait && await waitForMemory(JSON.parse(process.env.BATON_MEMORY_CONFIG ?? '{}'), review ? console.error : console.log))
+    recordTime('wait', before, Date.now());
+  const file = review ? null : join(mkdtempSync(join(tmpdir(), 'baton-check-')), 'output.log');
+  const fd = review ? null : openSync(file, 'wx+', 0o600);
+  if (!review) console.log(`Log: ${file}`);
   try {
     let launchError;
-    const start = performance.now();
-    const child = spawn(command, args, { stdio: ['inherit', fd, fd], env: { ...process.env, BATON_CHECK_FILE: undefined } });
+    const start = performance.now(), from = Date.now();
+    const child = spawn(command, args, { stdio: review ? 'inherit' : ['inherit', fd, fd], env: { ...process.env, BATON_CHECK_FILE: undefined } });
     const [code, signal] = await new Promise((resolve) => {
       child.on('error', (error) => { launchError = error; });
       child.on('close', (...result) => resolve(result));
     });
     if (launchError) console.error(`baton-check: ${launchError.message}`);
     const status = launchError ? (launchError.code === 'ENOENT' ? 127 : 126) : (code ?? 128 + constants.signals[signal]);
+    const end = Date.now();
+    if (review) { recordTime('review', from, end); return status; }
     const size = fstatSync(fd).size, buffer = Buffer.alloc(Math.min(size, previewBytes));
     const count = readSync(fd, buffer, 0, buffer.length, size - buffer.length);
     const preview = checkPreview(buffer.subarray(0, count), size > buffer.length, status === 0);
     console.log(`Exit status: ${status}${signal ? ` (${signal})` : ''}`);
     if (preview) console.log(preview);
-    try { recordCheck(command, args, wait, status, performance.now() - start, fd, size, file); }
+    let queued;
+    try { queued = recordCheck(command, args, wait, status, performance.now() - start, fd, size, file); }
     catch (e) { console.error(`baton-check: could not record check: ${e.message}`); }
+    recordTime(queued ? 'wait' : 'tests', from, end);
     return status;
   } finally {
-    closeSync(fd);
+    if (fd !== null) closeSync(fd);
   }
 }
 

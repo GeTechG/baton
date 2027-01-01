@@ -12,10 +12,11 @@ stage names and quoted output as written.
 
 - **Waves:** humans file issues as `todo`. Up to `maxWave` (default 5) workers run at once. An `active` issue waiting
   to retry a check keeps its footprint but frees its worker slot. When slots are free, baton asks the orchestrator
-  to fill them. One model call sees the first `maxWave` (in the
-  board's manual order: higher = first) not yet started `todo` issues and every parked one that pass the hard gates
-  below (so none overlaps an issue in work), with the not yet started ones taken greedily: one whose footprint overlaps
-  an issue already taken into that window is skipped (it stays first in line for the next wave), with their descriptions, footprints, blockers (each with its status: all closed, baton checked) and people's latest comments,
+  to fill them. One model call sees all eligible parked issues first and up to `maxWave` new candidates.
+  Hard gates always apply. In board order, Baton prefers new tasks whose paths are disjoint from work in progress,
+  known footprints of returning workers and earlier picks. Where `overlap` is enabled, conflicts fill unused places
+  in board order. Once enough candidates exist including fallbacks, only known footprints are scanned further so a
+  wave cannot trigger estimates of the entire backlog. The model sees descriptions, footprints, blockers and comments,
   what is in work, the number of free slots, the other open and recently closed issues,
   every agent's name and description, and each project's `AGENTS.md`. It answers which issues start now (at most one per
   free slot) and which agent takes each; baton starts them. An offered issue it does not start is **refused**: it is
@@ -159,6 +160,8 @@ The same guidance applies on resume.
 
 For example, if two reads in the same recovery path need the same file check, cover both in one fix.
 If the second read requires a new platform dependency, explain that constraint in a follow-up.
+After a clean review, report independent pre-existing defects separately. Reopen the branch for regressions, missed
+requirements or unsafe delivery. When the same cause survives two fixes, consult the advisor if available.
 Project review requirements still apply. Filing an issue cannot clear a review finding.
 
 ### Reporting a defect from a worker
@@ -203,8 +206,7 @@ the offer window. Setting `footprint` on the issue bypasses estimation.
 `overlap: true` drops the footprint gate for the project: issues whose footprints overlap may be in work at once, and
 the merge conflicts are the agents' to resolve (meant for a project with `land`). Footprints are still estimated and
 compared: the orchestrator sees, next to a waiting issue's footprint, the issues in work or waiting it overlaps
-(`footprint: src/a.js (overlaps APP-3)`), and is told an overlap alone is no reason to wait, only work that would redo
-or undo the other issue's.
+(`footprint: src/a.js (overlaps APP-3)`), and can fill spare slots with those tasks if they are logically independent.
 
 `setup` is a shell command baton runs in an issue's worktree right after creating it, before the agent starts (so also
 after the `fresh` label; not on later runs in the kept worktree): what the repo needs before a session and its MCP
@@ -347,7 +349,8 @@ the first column for `model`. The bundled worker uses `gemini-4-hydrogen-high`, 
 | `advisor` | Opus 5.5 High | GPT-6.3 Astra High | Gemini 4 Neon XHigh |
 
 Use `worker` for routine changes, `worker-focused` for involved work with a known subsystem and a focused check, and
-`worker-heavy` for difficult cross-subsystem or cross-platform diagnosis and risky implementation. The orchestrator follows
+`worker-heavy` from the start for filesystem security, transactional writes and rollback, races, risky migrations
+or coordinated changes across subsystems or platforms, even when a focused test exists. The orchestrator follows
 project rules and is guided to keep a parked worker's assignment. A worker that gets stuck after a focused attempt can hand
 its issue to the available `worker-heavy` profile when the project rules allow it. It records the evidence and next step on
 the issue so the new session can continue in the same worktree, including when the profiles use different providers.
@@ -442,6 +445,28 @@ The bundled workers request a 200,000-token auto-compaction window in Claude Cod
 Antigravity uses its built-in automatic compaction. On Codex, `codexToolOutputTokens` also caps stored tool output at 4,000
 tokens per result. Set `compactTokens` to a number or a map keyed by provider in a local profile to adjust the supported
 CLI limits. Omit it to use CLI defaults. Existing `codexCompactTokens` settings still work for Codex.
+
+## Issue timing
+
+Run `node timing.mjs` for all recorded issues or `node timing.mjs APP-1` for one. The report shows completed
+intervals in seconds from the first observed launch. It needs no tracker access. Recording begins after updating
+and restarting Baton. It cannot reconstruct old runs or time before assignment.
+
+- `review` measures independent reviewer commands. Where compatible with the project's review rules, prefix the
+  existing command with `baton-check --review`, for example `baton-check --review timeout 600 reviewer ...`.
+  This mode passes the standard streams through and returns the command's status. Keep existing timeouts, redirections
+  and required review steps. The separate `advisor` column covers consultations.
+- `tests` covers other completed `baton-check` commands, including builds and checks. `wait` measures the wrapper's
+  memory waits and confirmed initial test-slot timeouts. Queue time inside successful checks remains in `tests`.
+- `land` counts time after a run ends while the issue is observed in `in_review` with the land label. This includes
+  blockers, queueing and the batch gate. `idle` covers other gaps between runs or before cleanup, including retries.
+- `implementationEstimate` is the remaining worker time. It includes investigation, model latency, unwrapped or
+  interrupted commands and any missing timing records. A zero means no time observed in that category. Baton sees
+  exits and tracker changes on a tick, so polling delays and downtime can affect estimates.
+
+Each issue's `total` counts overlapping intervals once, preferring review over checks and checks over waits.
+Parallel issues can share a gate, so adding their times overstates machine time. The scheduler saves only issue keys,
+phase names and millisecond timestamps in `state/issue-timing.jsonl`. Timing has no bearing on check results or scheduling.
 
 ## Measuring Codex usage
 

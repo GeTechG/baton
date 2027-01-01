@@ -26,6 +26,7 @@ import { fileURLToPath } from 'node:url';
 import { readCheckRecords } from './scripts/check-log.mjs';
 import { readCheckpoint } from './scripts/worker-context.mjs';
 import { appendUsage, codexUsage, jsonLines } from './usage.mjs';
+import { timingRecord } from './timing.mjs';
 import { plain, say } from './watch.mjs';
 
 // Relative paths in the config (lific.bin, stateDir, agents, path, worktrees) resolve against the baton checkout.
@@ -55,6 +56,20 @@ const relabel = (key, flag, label, ...extra) => { const go = () => t('issue', 'u
 const gh = (...a) => run('gh', a);
 const H = (...a) => JSON.parse(run('herdr', a) || '{}').result; // cfg.herdr; some commands (pane run) print nothing
 const try_ = (f) => { try { return f(); } catch { return null; } };
+
+function observeTime(key, r, phase) {
+  const end = Date.now();
+  if (r?.timing) {
+    const file = r.timing.phase === 'worker' && r.checkFile && `${r.checkFile}.timing`;
+    const steps = file && try_(() => jsonLines(readCheckRecords(file)));
+    const record = timingRecord(key, r.timing, end, steps);
+    if (record) {
+      try { appendFileSync(`${DIR}/issue-timing.jsonl`, JSON.stringify(record) + '\n', { mode: 0o600 }); }
+      catch { console.warn('Could not write issue-timing.jsonl'); }
+    }
+  }
+  if (phase) r.timing = { phase, start: end };
+}
 
 const USAGE = `${DIR}/codex-usage.jsonl`;
 const USAGE_SCRIPT = fileURLToPath(new URL('./usage.mjs', import.meta.url));
@@ -351,16 +366,29 @@ export function fixes(out, keys, open) {
   }
   return res;
 }
-// What the orchestrator is offered, from the todo issues free of blockers and humans (board order): those that pass
-// ok(i, taken) (no footprint overlap with an issue in work nor with `taken`), every parked one (has a run; checked
-// against work only) and the first `max` not yet started, taken greedily: one that overlaps an issue already in the
-// window is skipped, so the window does not fill with issues of which only one can start. Parked first. ok is called
-// only on what is still in reach of the window: it may estimate a footprint.
-export function offer(todo, ok, parked, max = CFG.maxWave) {
-  let n = 0;
-  const res = [];
-  for (const i of todo) if ((parked(i) ? ok(i, []) : n < max && ok(i, res) && ++n)) res.push(i);
-  return [...res.filter(parked), ...res.filter((i) => !parked(i))];
+// Keep the hard gates in board order. Prefer fresh work disjoint from all resumptions,
+// held issues and earlier choices. Overlap is a fallback only for projects that allow it.
+export function offer(todo, ok, parked, max = CFG.maxWave, prefer = () => true) {
+  const resumes = [], fresh = [], fallback = [], taken = [];
+  const returning = todo.filter(parked);
+  for (const i of todo) {
+    if (parked(i)) {
+      if (ok(i, [])) {
+        resumes.push(i);
+        taken.push(i);
+      }
+      continue;
+    }
+    if (fresh.length >= max) continue;
+    // Once we could fill the window, only look further at already known footprints.
+    if (fresh.length + fallback.length >= max && i.footprint == null) continue;
+    if (!ok(i, taken)) continue;
+    if (prefer(i, [...returning.filter(x => x.footprint != null), ...fresh])) {
+      fresh.push(i);
+      taken.push(i);
+    } else fallback.push(i);
+  }
+  return [...resumes, ...fresh, ...fallback.slice(0, max - fresh.length)];
 }
 // A delayed check keeps its active issue and footprint, but releases the worker slot.
 export const slots = (issues, max = CFG.maxWave, runs = {}) =>
@@ -571,6 +599,8 @@ const languagePolicy = 'Write project and agent instructions in English. Write e
 const reportPolicy = 'Use these rules for incidental findings on every run, including resumes. Preserve explicit maintainer directions and required reviews. ' +
   'Keep regressions introduced or worsened by this branch in this issue. Include small related fixes and tests here, even for pre-existing defects, ' +
   'when they serve the same goal without materially increasing scope or risk. Follow the footprint policy before editing. ' +
+  'After a clean review, keep independent pre-existing defects separate. Reopen for regressions, missed requirements or unsafe delivery. ' +
+  'If the same root cause survives two fixes, consult the advisor about the design where available. Follow project review rules. ' +
   'Record optional ideas, minor unrelated observations and unconfirmed suspicions in the issue comment only. Investigate risks to safe delivery before hand-off. ' +
   'Open or reuse a follow-up only for a confirmed, significant independent problem, a fix requiring substantially broader work or a cross-project dependency. ' +
   'Group symptoms with the same root cause. Name the source issue and explain why separate work is necessary. Link blockers required for safe delivery. ' +
@@ -588,6 +618,7 @@ const consultPolicy = 'If a consequential technical decision within the current 
   'and the relevant files or symbols. Set `lific issue update <KEY> --set advisor-request=<COMMENT-ID>` with the new comment ID and end your turn. ' +
   'Baton returns you to this session after the consultation. Keep ownership of implementation and verification. Do not repeat a question already answered.';
 const contextPolicy = 'Use `baton-check <command> [args...]` for noisy builds and tests, e.g. `baton-check timeout 1200 npm test`. ' +
+  'For timing, prefix independent reviewer commands with `baton-check --review` where compatible. This passes through stdin, stdout and stderr. Preserve review rules and timeouts. ' +
   'For Haxe builds and other memory-intensive checks, use `baton-check --wait-memory <command> [args...]` so the command waits for enough memory before it starts. ' +
   'It saves stdout and stderr to a file, prints an excerpt, and returns the command exit status. On failure, search the saved log for the failing check or error with `rg -n -m 8 -M 320 --max-columns-preview`, then read a small line range around the match. Reuse that log for diagnosis. ' +
   'During implementation, choose the smallest check that can verify the current change. Before hand-off, follow the project\'s required checks. If the landing gate returns the issue, start from the named failing stage and its saved output. ' +
@@ -805,6 +836,7 @@ export const ownBranch = (ref, base) => { const b = ref?.trim().replace(/^refs\/
 // The worktree's local branch goes with it once origin/<base> contains it (it lives in the shared checkout, so it would pile up).
 function forget(p, key, runs) {
   const r = runs[key];
+  observeTime(key, r);
   if (r?.usage && r.from != null && !alive(r)) finishRunOutput(key, r);
   const wt = runs[key]?.wt, killed = wt ? reap(wt) : 0, git = (...a) => run('git', ['-C', source(p), ...a]);
   if (runs[key]?.watch) try_(() => H('tab', 'close', runs[key].watch));
@@ -872,6 +904,7 @@ function start(p, i, runs, a, agents, request) {
   const guidance = a.provider !== 'claude' && a.name !== 'advisor' ? `\nCheck for new comments with lific comment list ${i.identifier} --limit 10 before handing off or closing. Page back if needed.` : '';
   const command = runCommand(a, r.session, first, HOOKS, prompt + guidance, CFG.agent, contextDir);
   const [bin, ...args] = tree.reuse ? withGuidance(command, p.base) : command;
+  observeTime(i.identifier, r, a.name === 'advisor' ? 'advisor' : 'worker');
   const child = spawn(bin, args, { cwd: r.wt, detached: true, stdio: ['ignore', out, out],
     env: agentEnv(process.env, { LIFIC_URL: CFG.lific.url, PATH: agentPath(`${DIR}/bin`, r.wt, process.env.PATH), BATON_INBOX: inbox(i.identifier),
       BATON_ISSUE: i.identifier, BATON_RUN: runMark(i.identifier, (r.total ?? 0) + 1), BATON_CONTEXT_FILE: contextFile, BATON_CHECK_FILE: r.checkFile }) });
@@ -978,12 +1011,12 @@ function orchestrate(projects, issues, waiting, agents, o, runs, statusOf, room)
     'collide with one in work or one you start. Starting nothing is a valid answer.\n' +
     'Every WAITING task has already passed the scheduler\'s own checks: all its blockers are closed (they are listed with their ' +
     'status) and its footprint overlaps no task that is in work, unless its footprint line says `(overlaps …)`: its project lets ' +
-    'such tasks run side by side and an agent resolves the merge conflicts, so an overlap alone is no reason to wait; leave it out ' +
+    'such tasks run together. Prefer earlier, disjoint tasks, then fill idle slots with overlapping work. Omit a collision ' +
     'only if it would redo or undo the other task\'s work. Do not check these two again from descriptions or comments: ' +
     'text that says a task still waits for a closed task is out of date. A closed task is finished and nothing collides with it.\n\n' +
     `# Agents\n${agents.map((a) => `- ${a.name}: ${a.description || '(no description)'}`).join('\n')}\n\n` +
     `# Project rules\n${rules.join('\n\n')}\n\n` +
-    `# WAITING (the human's order: top = do first)\n${waiting.map((i) => offered(i, repo(i), runs[i.identifier], statusOf)).join('\n\n')}\n\n` +
+    `# WAITING (resumptions first, then disjoint work, then overlap fallback, each in board order)\n${waiting.map((i) => offered(i, repo(i), runs[i.identifier], statusOf)).join('\n\n')}\n\n` +
     `# Other open tasks\n${issues.filter((i) => !waiting.includes(i)).map(line).join('\n') || '-'}\n\n` +
     `# Recently closed\n${closed.map(line).join('\n') || '-'}\n\n` +
     (o.instructions ? `# Maintainer's guidance\n${o.instructions}\n\n` : '') +
@@ -1318,14 +1351,21 @@ function tick() {
     const until = limitedUntil(output, Date.now(), !process.env.AGENT_TZ || process.env.AGENT_TZ === process.env.TZ);
     if (until) { limit = Math.max(limit, until); log(null, 'limit', key, 'run not counted, agents wait until', new Date(limit).toISOString().slice(11, 16), 'UTC'); }
     const records = r.checkFile && try_(() => readCheckRecords(r.checkFile));
+    observeTime(key, r, byKey[key] && inLand(byKey[key]) ? 'land' : 'idle');
     runs[key] = finishedRun(key, r, records || '', Date.now(), !!until);
     saveRuns(runs);
     if (r.checkFile) try_(() => rmSync(r.checkFile, { force: true }));
+    if (r.checkFile) try_(() => rmSync(`${r.checkFile}.timing`, { force: true }));
   }
   const limited = Date.now() < limit;
   const roomLeft = () => slots(issues, CFG.maxWave, runs);
   for (const [key, r] of Object.entries(runs)) {
     const i = byKey[key];
+    const waiting = i && inLand(i) ? 'land' : 'idle';
+    if (r.from == null && r.timing && r.timing.phase !== waiting) {
+      observeTime(key, r, waiting);
+      saveRuns(runs);
+    }
     if (i?.status === 'in_review' && r.n) { r.n = 0; saveRuns(runs); }
     if (!r.retry) continue;
     if (!keepRetry(i, r, profiles, statusOf)) {
@@ -1357,8 +1397,8 @@ function tick() {
   }
 
   // Wave: whenever fewer than cfg.maxWave issues are in work, the orchestrator fills the free slots from the startable
-  // issues, in board order. cfg.maxWave also caps the not yet started ones offered, none overlapping another; a todo issue that has a run was
-  // parked mid-work and is always offered. A needs-human issue is human-owned (spec approval, QA): no footprint call,
+  // issues. cfg.maxWave caps new candidates. Eligible resumptions always come first.
+  // Overlap projects can fill unused places with conflicting footprints. A needs-human issue is human-owned (spec approval, QA): no footprint call,
   // never offered.
   const held = issues.filter(flying);
   const free = issues.filter((x) => x.status === 'todo' && !whyNot(x, [], statusOf));
@@ -1377,11 +1417,18 @@ function tick() {
     t('issue', 'update', i.identifier, `--set=footprint=${value}`);
     log(null, 'footprint', i.identifier, value);
   }, (i, why) => log(null, 'footprint', i.identifier, 'failed', why));
-  const offering = () => offer(free.filter((x) => x.status === 'todo' && !(x.identifier in refused)), (x, taken) =>
-    ready(x) && !whyNot(x, [...held, ...taken], statusOf, projects[x.project_id].sharedPaths, projects[x.project_id].overlap), (x) => runs[x.identifier])
-    .map((x) => (x.said ??= said(tj('comment', 'list', x.identifier)), x));
+  const offering = () => {
+    const waiting = offer(free.filter(x => x.status === 'todo' && !(x.identifier in refused)),
+      (x, taken) => ready(x) && !whyNot(x, [...held, ...taken], statusOf, projects[x.project_id].sharedPaths, projects[x.project_id].overlap),
+      x => runs[x.identifier], CFG.maxWave, (x, taken) => !projects[x.project_id].overlap ||
+        !clashes(x, [...held, ...taken], projects[x.project_id].sharedPaths).length);
+    for (const x of waiting) {
+      x.said ??= said(tj('comment', 'list', x.identifier));
+      if (projects[x.project_id].overlap) x.shares = clashes(x, [...held, ...waiting], projects[x.project_id].sharedPaths);
+    }
+    return waiting;
+  };
   let waiting = offering();
-  for (const x of waiting) if (projects[x.project_id].overlap) x.shares = clashes(x, [...held, ...waiting], projects[x.project_id].sharedPaths);
   if (!waiting.length && Object.keys(refused).length && again(last.empties, (Date.now() - last.at) / 1000)) refused = {}, waiting = offering();
   if (!waiting.length) return;
   if (!o) throw new Error(`no orchestrator agent "${CFG.orchestrator ?? 'orchestrator'}" in agents/`);

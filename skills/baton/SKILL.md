@@ -63,6 +63,8 @@ fighting the scheduler.
   issue, explain why the work needs a separate issue and record the key on the source issue. File new work as
   `todo` in the owning project. Link it as a blocker if safe delivery depends on it. Never start it by hand.
   If the project is missing, comment and add `needs-human`. Never create a project yourself. Baton cannot see it.
+- After a clean review, report independent pre-existing defects separately. Keep regressions, missing requirements
+  and unsafe changes in scope. Consult the advisor if available when the same cause survives two fixes.
 - **Land queue** (when the repo's `AGENTS.md` says baton lands changes): do not merge into the base branch yourself.
   Push the branch, `lific issue update <KEY> --set branch=<branch>`, then `--status in_review --add-label land`, and stop.
   Leave the optional `land-first` label to maintainers. Use native blockers for required dependencies. Baton prioritizes
@@ -103,7 +105,8 @@ now and which agent takes each. An issue can be picked only when all of these ho
 - its `footprint` does not overlap an issue of the same project that is `active` or `in_review` (path-prefix match),
   unless the project allows overlapping footprints,
 - if it has not been started yet, it is among the first few such issues in the board's manual order (drag an issue up to
-  have it considered sooner).
+  have it considered sooner). Projects allowing overlap prefer disjoint footprints first and fill remaining
+  places with overlapping work in board order.
 
 So a new issue can start as soon as a slot comes free, and a clear title and description are what the orchestrator
 orders work by. An issue the orchestrator passes over is not offered again until the issues change or a person
@@ -139,6 +142,9 @@ comments before handing off or closing the issue. Your own comments get a hidden
 `<!-- baton <KEY> run <n> -->` line from the `lific` wrapper; leave it be, you need not add it yourself.
 
 ## Keeping worker context focused
+
+Where compatible with project rules, prefix independent reviewer commands with `baton-check --review` to measure
+review time. It passes through standard input, output and errors. Keep the existing review procedure and timeouts.
 
 Run noisy checks with `baton-check timeout 1200 npm test` or the project's equivalent. The wrapper prints the log path,
 exit status and a short excerpt. For Haxe builds and other memory-intensive checks, use `baton-check --wait-memory`,
