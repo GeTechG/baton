@@ -30,6 +30,10 @@ fighting the scheduler.
 
 ## Rules
 
+- When a run prompt identifies a base revision of `AGENTS.md`, read it with the supplied `git show`
+  command unless you already have that blob. Use its current workflow for decisions, review and escalation
+  across sessions. Keep package rules, explicit maintainer directions, permissions and human gates. Leave
+  the worktree and any in-progress merge intact when checking instructions.
 - Write project and agent instructions in English. Write new Lific issue titles and descriptions in Russian, including
   follow-up issues and defect reports. Preserve commands, identifiers, paths and quoted output as written.
 - **Never set an issue `active` yourself.** File it as `todo`; baton starts it when it is ready. Handing on an issue you

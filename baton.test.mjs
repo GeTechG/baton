@@ -6,7 +6,8 @@ import { list, overlaps, meta, whyNot, clashes, landDefer, notifyStep, repoMap, 
 import { landStatus } from './land-status.mjs';
 import { estimatedPaths, footprintPrompt, waveFootprints } from './baton.mjs';
 import { finishedRun, keepRetry, landMergePreflight, landQueue, landRefresh, landBaseChanged, staleGateAction, redBranch } from './baton.mjs';
-import { advisorRequest, agentProfiles, consulting, consultation, issueAgent, providerFor, runPrompt, runSession } from './baton.mjs';
+import { guidance, projectGuidance } from './scripts/project-guidance.mjs';
+import { withGuidance, advisorRequest, agentProfiles, consulting, consultation, issueAgent, providerFor, runPrompt, runSession } from './baton.mjs';
 import { codexUsage, jsonLines, usageSummary, weeklyQuota } from './usage.mjs';
 import { checkPreview, memoryStep, parseMeminfo, readCheckRecords, slotTimeout } from './scripts/check-log.mjs';
 import { checkpointText } from './scripts/worker-context.mjs';
@@ -1022,6 +1023,65 @@ test('both worker variants can consult across providers and resume their own thr
     assert.match(prompt, /advisor-request=<COMMENT-ID>/);
     assert.match(prompt, /configured default model and reasoning effort/);
   }
+});
+
+test('project guidance distinguishes missing, non-regular and unavailable base instructions', () => {
+  assert.match(guidance('main'), /could not refresh/);
+  assert.match(guidance('main', 'abc', ''), /No root AGENTS.md on origin\/main at abc/);
+  assert.match(guidance('main', 'abc', '120000 blob def\tAGENTS.md'), /Do not follow a link/);
+  assert.match(guidance('main', 'abc', '100755 blob def\tAGENTS.md'), /git show abc:AGENTS.md/);
+});
+
+test('reused worktrees get pinned base guidance without disturbing a merge or the landing base', async (t) => {
+  const { mkdtempSync, readFileSync, rmSync, writeFileSync } = await import('node:fs');
+  const dir = mkdtempSync(`${(await import('node:os')).tmpdir()}/baton guidance `);
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const remote = dir + '/remote', src = dir + '/src', wt = dir + '/issue';
+  const git = (cwd, ...args) => execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@t', ...args],
+    { cwd, encoding: 'utf8', stdio: 'pipe', timeout: 5000 }).trim();
+  git(dir, 'init', '-b', 'release/test', remote);
+  writeFileSync(remote + '/AGENTS.md', 'Old policy');
+  git(remote, 'add', '.');
+  git(remote, 'commit', '-m', 'old');
+  git(dir, 'clone', remote, src);
+  git(src, 'worktree', 'add', '-b', 'issue', wt);
+  const old = git(wt, 'rev-parse', 'HEAD');
+  writeFileSync(src + '/incoming', 'upstream');
+  git(src, 'add', '.');
+  git(src, 'commit', '-m', 'incoming');
+  git(wt, 'merge', '--no-commit', '--no-ff', 'release/test');
+  writeFileSync(wt + '/AGENTS.md', 'Local edits');
+  const fetchHead = git(wt, 'rev-parse', '--path-format=absolute', '--git-path', 'FETCH_HEAD');
+  writeFileSync(fetchHead, 'saved fetch');
+  const state = () => [git(wt, 'rev-parse', 'HEAD', 'MERGE_HEAD', 'origin/release/test'), git(wt, 'write-tree'),
+    readFileSync(fetchHead, 'utf8'), readFileSync(wt + '/AGENTS.md', 'utf8'), readFileSync(wt + '/incoming', 'utf8')];
+  const before = state();
+  assert.match(projectGuidance('release/test', wt), new RegExp(old));
+  writeFileSync(remote + '/AGENTS.md', 'New policy');
+  git(remote, 'commit', '-am', 'new');
+  const current = git(remote, 'rev-parse', 'HEAD');
+  const hooks = { codex: [], claude: '{}', agy: [] };
+  const prompt = 'Continue.\n$HOME "$(exit 1)" *';
+  for (const provider of ['codex', 'claude', 'agy']) {
+    const first = provider === 'claude';
+    const argv = runCommand({ provider, name: 'worker' }, 'session', first, hooks, prompt);
+    const echo = [process.execPath, '-e', 'console.log(JSON.stringify(process.argv.slice(1)))', '--'];
+    const [bin, ...args] = withGuidance([...echo, ...argv], 'release/test');
+    const result = JSON.parse(execFileSync(bin, args, { cwd: wt, encoding: 'utf8', timeout: 5000 }));
+    assert.deepEqual(result.slice(0, -1), argv.slice(0, -1));
+    assert.ok(result.at(-1).startsWith(argv.at(-1) + '\n\n'));
+    assert.ok(result.at(-1).includes(`git show ${current}:AGENTS.md`));
+    assert.match(result.at(-1), /over stale root instructions/);
+  }
+  assert.equal(git(wt, 'show', current + ':AGENTS.md'), 'New policy');
+  assert.equal(git(wt, 'rev-parse', 'refs/worktree/baton-guidance'), current);
+  assert.equal(git(src, 'for-each-ref', 'refs/worktree/baton-guidance'), '');
+  git(remote, 'rm', 'AGENTS.md');
+  git(remote, 'commit', '-m', 'remove');
+  assert.match(projectGuidance('release/test', wt), /No root AGENTS.md/);
+  git(src, 'remote', 'set-url', 'origin', dir + '/missing');
+  assert.match(projectGuidance('release/test', wt), /could not refresh/);
+  assert.deepEqual(state(), before);
 });
 
 test('worker prompts limit context and offer a one-way hand-off even across providers', () => {

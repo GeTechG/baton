@@ -47,7 +47,13 @@ stage names and quoted output as written.
   the base one). The orchestrator (`orchestrator` in `config.json` names another) never gets an issue: baton reads
   its provider, model and instructions, which give extra guidance for the choice. Files are read every tick: no restart to edit one.
 - **Runs:** one git worktree per issue, kept until the issue closes. A later run of the same agent resumes the
-  conversation and reuses the build output. The worktree hangs off the project's local checkout
+  conversation and reuses the build output. On every launch in an existing worktree, including a new session,
+  a hand-off or a consultation, the launcher fetches the configured base into a worktree-private Git ref.
+  The prompt identifies the base commit and root `AGENTS.md` blob so the agent can read the current workflow
+  without updating the issue branch, index, `FETCH_HEAD` or `origin/<base>`. The refresh runs outside the scheduler
+  tick with a 15-second fetch timeout. A missing file or unavailable base is reported in the prompt. Existing
+  human holds and scheduling rules are unchanged.
+  The worktree hangs off the project's local checkout
   (`path`) at `<path>.wt/<KEY>`, detached at `origin/<base>`; the agent makes its own branch. A checkout that is a git submodule works too: when the repo has `extensions.worktreeConfig` on, a
   new worktree would inherit the module's `core.worktree` (git would see every file as deleted), so baton gives it its own (`git config --worktree`), also for the land and milestone worktrees. The agent process starts
   in that worktree, so the selected CLI loads the repo's instructions and settings according to its usual trust policy. An `active` issue is the agent's to

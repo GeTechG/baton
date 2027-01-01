@@ -770,11 +770,11 @@ export function addTree(src, wt, ref) {
 // null = p.setup failed: no worktree is left (the next attempt makes and prepares a new one) and the issue waits for a human.
 function worktree(p, key) { // detached at origin/<base>; the agent creates or checks out its own branch
   const src = source(p), wt = wtDir(p, src, key), git = (...a) => run('git', ['-C', src, ...a]);
-  if (existsSync(wt)) return wt;
+  if (existsSync(wt)) return { wt, reuse: true };
   git('fetch', '-q', 'origin'); git('worktree', 'prune');
   addTree(src, wt, `origin/${p.base}`);
   const err = setup(p, key, wt, src);
-  if (err == null) return wt;
+  if (err == null) return { wt, reuse: false };
   try_(() => git('worktree', 'remove', '--force', wt)); rmSync(wt, { recursive: true, force: true });
   comment(key, `Bridge: the project's \`setup\` command failed in the new worktree, so no agent was started. Its last output:\n\n\`\`\`\n${err}\n\`\`\``);
   relabel(key, 'add', CFG.humanLabel);
@@ -826,6 +826,14 @@ function watchTab(key, r) {
   r.watch = made.tab.tab_id;
   H('pane', 'run', made.root_pane.pane_id, `BATON_CONFIG='${CFG_FILE}' node watch.mjs ${key}`);
 }
+// Refresh outside the scheduler tick. All providers put the prompt last, including agy's --print= form.
+// exec keeps the tracked PID and passes the original CLI arguments without shell interpolation.
+export function withGuidance(command, base) {
+  const script = fileURLToPath(new URL('./scripts/project-guidance.mjs', import.meta.url));
+  const launch = 'policy=$("$1" "$2" "$3") || policy="Project guidance refresh failed. Verify current project rules."\n' +
+    'prompt=$4\nshift 4\nexec "$@" "$prompt\n\n$policy"';
+  return ['/bin/sh', '-c', launch, 'baton-guidance', process.execPath, script, base, command.at(-1), ...command.slice(0, -1)];
+}
 function start(p, i, runs, a, agents, request) {
   const r = runs[i.identifier] ??= { n: 0 }, handed = !sameAssignment(r, a, i);
   const { session, workerSession } = runSession(r, a);
@@ -838,7 +846,9 @@ function start(p, i, runs, a, agents, request) {
   r.session = first ? (a.provider === 'claude' ? randomUUID() : null) : session;
   if (workerSession) r.workerSession = workerSession; else delete r.workerSession;
   if (request) r.advisorRequest = request.id; else delete r.advisorRequest;
-  if (!(r.wt ??= worktree(p, i.identifier))) { delete runs[i.identifier]; i.labels.push(CFG.humanLabel); return; } // parked on the next tick
+  const tree = r.wt ? { wt: r.wt, reuse: true } : worktree(p, i.identifier);
+  if (!tree) { delete runs[i.identifier]; i.labels.push(CFG.humanLabel); return; } // parked on the next tick
+  r.wt = tree.wt;
   const contextDir = a.name === 'advisor' ? undefined : issueContext(i.identifier);
   const contextFile = contextDir ? `${contextDir}/checkpoint.md` : undefined;
   if (contextDir) mkdirSync(contextDir, { recursive: true, mode: 0o700 });
@@ -854,7 +864,8 @@ function start(p, i, runs, a, agents, request) {
   r.from = statSync(logFile).size; // where this run's part of the log starts (limitedUntil)
   if (a.provider === 'codex') r.usage = usageCall(a.name, a.model, a.codexEffort); else delete r.usage;
   const guidance = a.provider !== 'claude' && a.name !== 'advisor' ? `\nCheck for new comments with lific comment list ${i.identifier} --limit 10 before handing off or closing. Page back if needed.` : '';
-  const [bin, ...args] = runCommand(a, r.session, first, HOOKS, prompt + guidance, CFG.agent, contextDir);
+  const command = runCommand(a, r.session, first, HOOKS, prompt + guidance, CFG.agent, contextDir);
+  const [bin, ...args] = tree.reuse ? withGuidance(command, p.base) : command;
   const child = spawn(bin, args, { cwd: r.wt, detached: true, stdio: ['ignore', out, out],
     env: agentEnv(process.env, { LIFIC_URL: CFG.lific.url, PATH: agentPath(`${DIR}/bin`, r.wt, process.env.PATH), BATON_INBOX: inbox(i.identifier),
       BATON_ISSUE: i.identifier, BATON_RUN: runMark(i.identifier, (r.total ?? 0) + 1), BATON_CONTEXT_FILE: contextFile, BATON_CHECK_FILE: r.checkFile }) });
