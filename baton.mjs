@@ -75,10 +75,15 @@ function sampleQuota(profiles) {
 const usageCall = (role, model, effort) => ({ id: randomUUID(), role, model, effort, startedAt: new Date().toISOString() });
 
 // ---- pure logic (tested in baton.test.mjs) ----
-// list() takes a property value or raw Haiku output: comma/newline separated, quotes/backticks/bullets/trailing
+// list() takes a property value or raw model output: comma/newline separated, quotes/backticks/bullets/trailing
 // punctuation stripped, prose (anything with a space) dropped.
 export const list = (s) => (s ?? '').split(/[,\n]/).map((x) => x.replace(/[`'"*]/g, '').trim().replace(/^- /, '').replace(/[.;:]+$/, ''))
   .filter((x) => x && !/\s/.test(x));
+export function estimatedPaths(out) {
+  const paths = list(out);
+  if (!paths.length) throw new Error('empty estimate');
+  return paths;
+}
 // A project's `sharedPaths` (each issue writes its own piece there, a rebase merges them) do not count on either side, so
 // a footprint of only them overlaps nothing. An empty footprint says nothing about what the issue touches: it overlaps everything.
 export const overlaps = (a, b, shared = []) => {
@@ -512,6 +517,30 @@ export function repoMap(paths, budget = 40000) {
   }
   return [...new Set(paths.map((f) => f.split('/')[0]))].join('\n');
 }
+export const footprintPrompt = (p, i, files) =>
+  `Repo paths:\n${files}\n\nTask:\n${i.title}\n${i.description ?? ''}\n\n${p.footprintHint ?? ''}\n` +
+  (p.sharedPaths?.length ? `If the task only edits shared paths (${p.sharedPaths.join(', ')}), list those paths even if the hint above excludes them.\n` : '') +
+  'Reply with ONLY a comma-separated list of repo paths this task will create or edit.';
+
+// A tick can build the offer more than once. Retry failures only when the next tick reads the board.
+export function waveFootprints(estimate, save, failed) {
+  const skipped = new Set();
+  return i => {
+    if (i.footprint != null) return true;
+    if (skipped.has(i)) return false;
+    try {
+      const fp = estimatedPaths(estimate(i));
+      save(i, fp.join(', '));
+      i.footprint = fp;
+      return true;
+    } catch (e) {
+      skipped.add(i);
+      failed(i, String(e?.message ?? e).split('\n')[0]);
+      return false;
+    }
+  };
+}
+
 export function requestedFootprint(issue, comments, bot = CFG.agent.user) {
   const requestId = Number(issue.properties?.['footprint-request']);
   if (!Number.isSafeInteger(requestId) || requestId <= 0) return null;
@@ -910,17 +939,11 @@ function ask(provider, model, prompt, effort, role) {
     return try_(() => readFileSync(answer, 'utf8')) ?? '';
   } finally { rmSync(cwd, { recursive: true, force: true }); }
 }
-function estimateFootprint(p, i, o) { // bounded, fresh LLM call; persisted on the issue
+function estimateFootprint(p, i, o) {
   const files = repoMap(gh('api', `repos/${p.repo}/git/trees/${p.base}?recursive=1`, '-q', '.tree[].path').split('\n'));
-  const prompt = `Repo paths:\n${files}\n\nTask:\n${i.title}\n${i.description ?? ''}\n\n${p.footprintHint ?? ''}\n` +
-    'Reply with ONLY a comma-separated list of repo paths this task will create or edit.';
   const provider = o?.provider ?? providerFor(CFG.provider, CFG.orchestrator ?? 'orchestrator', CFG.orchestrator);
   const effort = provider === 'claude' ? undefined : agentEffort(o);
-  const out = ask(provider, provider === 'claude' ? 'haiku' : o?.model, prompt, effort, 'footprint').trim(); // stdin: argv has a size limit
-  const fp = list(out);
-  t('issue', 'update', i.identifier, `--set=footprint=${fp.join(', ')}`);
-  log(null, 'footprint', i.identifier, fp.join(', '));
-  return fp;
+  return ask(provider, provider === 'claude' ? 'haiku' : o?.model, footprintPrompt(p, i, files), effort, 'footprint');
 }
 
 // One model call, no tools: the model and extra guidance come from the orchestrator agent `o` (agents/orchestrator.json).
@@ -1333,8 +1356,12 @@ function tick() {
   // comments on it, so the next wave gets the ones behind it at once.
   const same = snapshot(issues) === last.snap, busy = () => roomLeft() < CFG.maxWave;
   let refused = stillRefused(last.refused, same, (k) => JSON.stringify(byKey[k].said ??= said(tj('comment', 'list', k))));
-  const offering = () => offer(free.filter((x) => x.status === 'todo' && !(x.identifier in refused)), (x, taken) => (x.footprint ??= estimateFootprint(projects[x.project_id], x, o),
-    !whyNot(x, [...held, ...taken], statusOf, projects[x.project_id].sharedPaths, projects[x.project_id].overlap)), (x) => runs[x.identifier])
+  const ready = waveFootprints(i => estimateFootprint(projects[i.project_id], i, o), (i, value) => {
+    t('issue', 'update', i.identifier, `--set=footprint=${value}`);
+    log(null, 'footprint', i.identifier, value);
+  }, (i, why) => log(null, 'footprint', i.identifier, 'failed', why));
+  const offering = () => offer(free.filter((x) => x.status === 'todo' && !(x.identifier in refused)), (x, taken) =>
+    ready(x) && !whyNot(x, [...held, ...taken], statusOf, projects[x.project_id].sharedPaths, projects[x.project_id].overlap), (x) => runs[x.identifier])
     .map((x) => (x.said ??= said(tj('comment', 'list', x.identifier)), x));
   let waiting = offering();
   for (const x of waiting) if (projects[x.project_id].overlap) x.shares = clashes(x, [...held, ...waiting], projects[x.project_id].sharedPaths);

@@ -4,6 +4,7 @@ import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { list, overlaps, meta, whyNot, clashes, landDefer, notifyStep, repoMap, freshStep, runStep, limitedUntil, agentEnv, agentPath, tail, holder, snapshot, refuse, stillRefused, again, fixes, offer, slots, offered, said, team, picks, reason, oneShot, profile, sameAgent, runCommand, codexThread, codexOneShot, agySession, agyOneShot, byBoard, footprintPolicy, requestedFootprint, firstPrompt, setup, reap, milestoneQueueEmpty, milestoneDue, landedWork, redStages, culprit, excerpt, fixIssue, landable, lateWork, landDue, probe, landStages, landCmd, bounced, news, inboxSettings, inboxHook, runMark, marked, lificWrapper, unseen, ownBranch, addTree } from './baton.mjs';
 import { landStatus } from './land-status.mjs';
+import { estimatedPaths, footprintPrompt, waveFootprints } from './baton.mjs';
 import { finishedRun, keepRetry, landMergePreflight, landQueue, landRefresh, landBaseChanged, staleGateAction, redBranch } from './baton.mjs';
 import { advisorRequest, agentProfiles, consulting, consultation, issueAgent, providerFor, runPrompt, runSession } from './baton.mjs';
 import { codexUsage, jsonLines, usageSummary, weeklyQuota } from './usage.mjs';
@@ -18,6 +19,45 @@ test('footprint parsing: backticks, trailing punctuation, bullets, prose', () =>
   assert.deepEqual(list('src/b.js, test/farewell.test.js.'), ['src/b.js', 'test/farewell.test.js']);
   assert.deepEqual(list('Files this task edits:\n- **src/c.js**\n- test/area.test.js;'), ['src/c.js', 'test/area.test.js']);
   assert.deepEqual(list(undefined), []);
+});
+
+test('footprint: reject empty estimates without changing how stored empty footprints are compared', () => {
+  for (const out of ['', '  \n', ', ,', 'No paths to list.']) assert.throws(() => estimatedPaths(out), /empty estimate/);
+  assert.deepEqual(estimatedPaths('`specs/audio.md`, src/audio.js.'), ['specs/audio.md', 'src/audio.js']);
+  assert.equal(overlaps(issue('OS-1', { fp: '' }).footprint, ['src/']), true);
+});
+
+test('footprint: ask for actual shared paths when the hint would leave an empty estimate', () => {
+  const p = { sharedPaths: ['specs/', 'docs/log.md'], footprintHint: 'Omit specs/.' };
+  const task = { title: 'Update spec', description: 'Edit specs/audio.md' };
+  const prompt = footprintPrompt(p, task, 'specs/');
+  assert.match(prompt, /Edit specs\/audio.md/);
+  assert.match(prompt, /Omit specs\/\.[\s\S]*only edits shared paths \(specs\/, docs\/log.md\).*list those paths/);
+  assert.doesNotMatch(footprintPrompt({}, task, 'specs/'), /shared paths/);
+});
+
+test('wave: an empty or failed footprint skips only that issue, once per tick, even for parked work', () => {
+  const todo = [issue('OS-1', { fp: 'src/a' }), issue('OS-2'), issue('OS-3'), issue('OS-4'), issue('OS-5'), issue('OS-6')];
+  const attempts = [], writes = [], failures = [];
+  const ready = waveFootprints(i => {
+    attempts.push(i.identifier);
+    if (i === todo[1]) return '';
+    if (i === todo[2]) throw new Error('tree unavailable\nmore output');
+    return '`specs/audio.md`';
+  }, (i, value) => {
+    writes.push([i.identifier, value]);
+    if (i === todo[3]) throw new Error('write failed');
+  }, (i, reason) => failures.push([i.identifier, reason]));
+  const waiting = () => offer(todo, ready, i => i === todo[2], 2);
+  assert.deepEqual(waiting(), [todo[0], todo[4]]);
+  assert.deepEqual(waiting(), [todo[0], todo[4]]);
+  assert.deepEqual(attempts, ['OS-2', 'OS-3', 'OS-4', 'OS-5']);
+  assert.deepEqual(writes, [['OS-4', 'specs/audio.md'], ['OS-5', 'specs/audio.md']]);
+  assert.deepEqual(failures, [['OS-2', 'empty estimate'], ['OS-3', 'tree unavailable'], ['OS-4', 'write failed']]);
+  assert.deepEqual(todo.map(i => i.footprint), [['src/a'], null, null, null, ['specs/audio.md'], null]);
+  const retry = waveFootprints(() => 'src/b', () => {}, assert.fail);
+  assert.deepEqual(offer(todo, retry, () => false, 2), todo.slice(0, 2));
+  assert.deepEqual(todo[1].footprint, ['src/b']);
 });
 
 test('tracker issue -> scheduler terms: footprint and agent properties, native blockers, active = in_progress', () => {

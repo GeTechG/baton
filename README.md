@@ -164,8 +164,15 @@ issue that waits on it. A configured project baton does not see is in `bridge.lo
 
 `sharedPaths` lists paths nearly every issue names but writes only its own piece of (its own folder under them, its own
 line in a shared file), so a rebase merges the edits, e.g. `["openspec/", "docs/tech-debt.md"]`. When footprints are
-compared, a path in the list or under it does not count on either side, so a footprint of only shared paths overlaps
-nothing; an empty footprint overlaps everything.
+compared, a path in the list or under it does not count on either side. A footprint of only shared paths overlaps
+nothing. An empty footprint overlaps everything.
+
+When an issue has no `footprint`, baton estimates it before offering the issue to the orchestrator. For work entirely
+under `sharedPaths`, the estimator is asked to list the actual paths even if `footprintHint` normally excludes them.
+If the estimate yields no paths, baton skips the write. An empty estimate, a failed tree lookup or model call, or a
+failed write to Lific leaves that issue out of the current tick. Baton logs `footprint <KEY> failed <reason>` in
+`bridge.log` and continues filling the wave. It retries once per tick when the issue is eligible and in reach of
+the offer window. Setting `footprint` on the issue bypasses estimation.
 
 `overlap: true` drops the footprint gate for the project: issues whose footprints overlap may be in work at once, and
 the merge conflicts are the agents' to resolve (meant for a project with `land`). Footprints are still estimated and
