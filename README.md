@@ -303,15 +303,15 @@ The orchestrator's provider handles both wave selection and footprint estimation
 as a model name for the selected provider, or as an object keyed by provider. Check any local profiles with a fixed
 model name when switching providers. Set `claudeEffort`, `codexEffort` or `agyEffort` in each agent's JSON profile to choose its reasoning effort
 (for `agy`, use `agyEffort` only with a base model ID). Run `agy models` as the worker's OS user and use the ID from
-the first column for `model`. The bundled worker uses `gemini-helium-medium`, which already sets the effort.
+the first column for `model`. The bundled worker uses `gemini-4-hydrogen-high`, which already sets the effort.
 
 | Profile | Claude Code | Codex | Antigravity CLI |
 | --- | --- | --- | --- |
-| `worker` | Sonnet 5.5 Medium | GPT-6.1 Terra Medium | Gemini Helium Medium |
+| `worker` | Sonnet 5.5 Medium | GPT-6.1 Terra Medium | Gemini 4 Hydrogen High |
 | `worker-focused` | Sonnet 5.5 High | GPT-6.1 Terra High | Gemini 4 Neon Medium |
 | `worker-heavy` | Opus 5.5 Medium | GPT-6.2 Sol Medium | Gemini 4 Neon High |
 | `orchestrator` | Sonnet 5.5 | GPT-6.2 Sol Medium | Gemini 4 Neon Medium |
-| `advisor` | Opus 5.5 High | GPT-6.3 Astra High | Gemini 4 Neon High |
+| `advisor` | Opus 5.5 High | GPT-6.3 Astra High | Gemini 4 Neon XHigh |
 
 Use `worker` for routine changes, `worker-focused` for involved work with a known subsystem and a focused check, and
 `worker-heavy` for difficult cross-subsystem or cross-platform diagnosis and risky implementation. The orchestrator follows

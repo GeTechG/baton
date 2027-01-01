@@ -240,7 +240,7 @@ test('Codex worker variants set Standard speed, bounded context and matching sub
   const advisor = JSON.parse(readFileSync('agents/advisor.json', 'utf8'));
   const profiles = team(agentProfiles([worker, advisor], 'codex'));
   assert.deepEqual(profiles.agents.map((a) => [a.name, a.model, a.codexEffort]), [
-    ['worker', 'gpt-6.2-sol', 'medium'], ['worker-focused', 'gpt-6.2-sol', 'xhigh'], ['worker-heavy', 'gpt-6.3-astra', 'xhigh'],
+    ['worker', 'gpt-6.1-terra', 'medium'], ['worker-focused', 'gpt-6.1-terra', 'high'], ['worker-heavy', 'gpt-6.2-sol', 'medium'],
   ]);
   const thresholds = { worker: 160000, 'worker-focused': 200000, 'worker-heavy': 240000 };
   for (const a of profiles.agents) for (const first of [true, false]) {
@@ -283,7 +283,7 @@ test('Claude and Antigravity resolve all worker tiers with their own CLI options
   }
   const agy = team(agentProfiles([worker, advisor], 'agy'));
   assert.deepEqual(agy.agents.map((a) => [a.name, a.model]), [
-    ['worker', 'gemini-4-neon-high'], ['worker-focused', 'gemini-4-neon-xhigh'], ['worker-heavy', 'gemini-4-neon-xhigh'],
+    ['worker', 'gemini-4-hydrogen-high'], ['worker-focused', 'gemini-4-neon-medium'], ['worker-heavy', 'gemini-4-neon-high'],
   ]);
   for (const a of agy.agents) for (const first of [true, false]) {
     const argv = runCommand(a, 'session', first, hooks, 'prompt');
