@@ -53,11 +53,16 @@ fighting the scheduler.
   circular blockers. Verify the combined candidate through the project's required gate, follow its handoff and land queue
   rules, and close related issues only when their fixes land. Preserve human review gates and independent or cross-project
   dependencies.
-- An issue is done as planned. What comes up on the way: same area, small and needing no decision — done in the same
-  issue and mentioned in the comment; same area but larger, or unrelated — a separate issue; work for another project —
-  an issue there, linked as a blocker of the one that needs it. All filed as `todo`, none started by hand. Don't create a
-  project: one you create is yours alone, baton does not see it nor its issues as blockers. If the work has no project
-  yet, say so in a comment and add `needs-human`.
+- Keep regressions introduced or worsened by your branch in this issue. Include small related fixes, tests,
+  diagnostics and documentation that serve the same goal without materially increasing scope or risk, even
+  for pre-existing problems. Follow the footprint rules for missing paths. Mention the fixes in your comment.
+- Keep optional ideas, minor unrelated observations and unconfirmed suspicions in the issue comment only.
+  Investigate risks to safe delivery before hand-off.
+- Open or reuse a follow-up for a confirmed, significant independent problem, a fix requiring substantially
+  broader work or a dependency in another project. Group symptoms with the same root cause. Name the source
+  issue, explain why the work needs a separate issue and record the key on the source issue. File new work as
+  `todo` in the owning project. Link it as a blocker if safe delivery depends on it. Never start it by hand.
+  If the project is missing, comment and add `needs-human`. Never create a project yourself. Baton cannot see it.
 - **Land queue** (when the repo's `AGENTS.md` says baton lands changes): do not merge into the base branch yourself.
   Push the branch, `lific issue update <KEY> --set branch=<branch>`, then `--status in_review --add-label land`, and stop.
   Leave the optional `land-first` label to maintainers. Use native blockers for required dependencies. Baton prioritizes
@@ -168,8 +173,8 @@ lific issue update <KEY> --status done                   # delivered; unblocks w
 lific issue update <KEY> --add-label needs-human         # park for a human
 ```
 
-For a defect, search first with `lific search --project <PREFIX> <failing check or symptom>`. Add new reproduction
-evidence to a confirmed open match. For a new defect inside a baton worker, use
+For a defect that needs separate work, search first with `lific search --project <PREFIX> <failing check or symptom>`.
+Add new reproduction evidence to a confirmed open match. For a new defect inside a baton worker, use
 `lific issue report --project <PREFIX> --signature <failure-slug> --title <TITLE> --description <DETAILS> --footprint <PATHS>`.
 Choose the lowercase slug from the failing operation and observed symptom. Workers that submit the same signature in
 the same project get one open issue. Use the returned issue key when linking dependencies or recording what you found.

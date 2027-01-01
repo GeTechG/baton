@@ -141,7 +141,27 @@ bin/lific service stop      # stop the tracker (it returns on reboot)
 
 baton does not survive a reboot: run `scripts/up.sh` again. After `git pull`: `scripts/down.sh && scripts/up.sh`.
 
-## Reporting a defect from a worker
+## Handling findings during a worker run
+
+When implementation or review uncovers a problem, first check whether it belongs to the current fix.
+The same guidance applies on resume.
+
+- **Fix it here.** Keep regressions introduced or worsened by the branch in the issue. Include small related
+  fixes, tests, diagnostics and documentation when they serve the same goal without materially increasing
+  scope or risk. This includes pre-existing cases. Follow the footprint policy for any missing paths.
+  Mention the fixes in the hand-off comment.
+- **Comment only.** Record optional ideas, minor unrelated observations and unconfirmed suspicions in
+  the issue comment. Investigate anything that could prevent safe delivery before hand-off.
+- **Track separate work.** Open or reuse an issue for a significant independent defect you confirmed,
+  a fix that requires substantially broader work or a dependency in another project. Group symptoms of
+  the same cause together. Explain why the work needs a separate issue and link it from the original.
+  If safe delivery depends on it, make it a blocker.
+
+For example, if two reads in the same recovery path need the same file check, cover both in one fix.
+If the second read requires a new platform dependency, explain that constraint in a follow-up.
+Project review requirements still apply. Filing an issue cannot clear a review finding.
+
+### Reporting a defect from a worker
 
 Search the project with `lific search --project <PREFIX> <failing check or symptom>`. Review likely open matches and
 add new reproduction steps or test cases to the matching issue. For a new defect, use the worker's `lific` wrapper.

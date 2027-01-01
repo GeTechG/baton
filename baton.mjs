@@ -568,7 +568,13 @@ export const footprintPolicy = p => [
 ].join(' ');
 const languagePolicy = 'Write project and agent instructions in English. Write every new Lific issue title and description in Russian, ' +
   'including follow-ups and defect reports. Preserve code, commands, paths, identifiers and quoted output as written.';
-const reportPolicy = 'Before filing a defect, use `lific search --project <PREFIX> <failing check or symptom>` and inspect likely open matches. ' +
+const reportPolicy = 'Use these rules for incidental findings on every run, including resumes. Preserve explicit maintainer directions and required reviews. ' +
+  'Keep regressions introduced or worsened by this branch in this issue. Include small related fixes and tests here, even for pre-existing defects, ' +
+  'when they serve the same goal without materially increasing scope or risk. Follow the footprint policy before editing. ' +
+  'Record optional ideas, minor unrelated observations and unconfirmed suspicions in the issue comment only. Investigate risks to safe delivery before hand-off. ' +
+  'Open or reuse a follow-up only for a confirmed, significant independent problem, a fix requiring substantially broader work or a cross-project dependency. ' +
+  'Group symptoms with the same root cause. Name the source issue and explain why separate work is necessary. Link blockers required for safe delivery. ' +
+  'Before filing a defect, use `lific search --project <PREFIX> <failing check or symptom>` and inspect likely open matches. ' +
   'Add new reproduction or test evidence to a confirmed match. Otherwise use `lific issue report --project <PREFIX> --signature <failure-slug> ' +
   '--title <TITLE> --description <DETAILS> --footprint <PATHS>`. Choose the slug from the operation and exact observed failure, independent of the source issue and commit. ' +
   'Use the issue key returned by the command for follow-up and blocker links.';

@@ -1108,6 +1108,20 @@ test('worker prompts limit context and offer a one-way hand-off even across prov
   }
 });
 
+test('workers triage incidental findings before reporting defects, including on resume', async () => {
+  const { readFileSync } = await import('node:fs');
+  const worker = JSON.parse(readFileSync('agents/worker.json', 'utf8'));
+  for (const a of agentProfiles([worker], 'codex')) for (const first of [true, false]) {
+    const prompt = runPrompt(a, {}, issue('OS-1'), first);
+    assert.doesNotMatch(prompt, /An unrelated problem or an improvement idea: a separate issue/);
+    assert.match(prompt, /introduced or worsened by this branch/);
+    assert.match(prompt, /small related fixes.*pre-existing/);
+    assert.match(prompt, /optional ideas.*unconfirmed.*comment only/);
+    assert.match(prompt, /significant independent problem.*same root cause.*why separate work is necessary/);
+    assert.match(prompt, /safe delivery.*lific search.*lific issue report/);
+  }
+});
+
 test('advisor: pass the exact request and accept a matching answer only from the current advisor run', () => {
   const i = { identifier: 'OS-1', properties: { 'advisor-request': '42' } };
   const r = { agent: 'advisor', advisorRequest: 42, total: 8 };
