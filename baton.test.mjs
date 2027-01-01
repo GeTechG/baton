@@ -437,10 +437,12 @@ ${action}
   const log = first.match(/Log: (.+)/)[1];
   const second = check('--stage=some tests', 'exec sleep 5', 124);
   assert.match(second, /baton-check: test slot retry recorded/);
+  assert.deepEqual(jsonLines(readCheckRecords(file + '.timing')).map(x => x.phase), ['wait', 'wait']);
   const worker = { name: 'worker-heavy', provider: 'codex' };
-  const r = { wt: dir, agent: worker.name, provider: worker.provider, total: 2, session: 'thread', n: 2, from: 0, pos: 81, checkFile: file };
+  const r = { wt: dir, timing: { phase: 'idle', start: 100 }, agent: worker.name, provider: worker.provider, total: 2, session: 'thread', n: 2, from: 0, pos: 81, checkFile: file };
   const queued = finishedRun('OS-1', r, readCheckRecords(file), 100);
   const resumed = JSON.parse(JSON.stringify(queued));
+  assert.deepEqual(resumed.timing, { phase: 'idle', start: 100 });
   assert.equal(resumed.retry.checks.length, 2);
   assert.equal(resumed.wt, dir);
   assert.equal(resumed.pos, 81);
@@ -1108,6 +1110,15 @@ test('worker prompts limit context and offer a one-way hand-off even across prov
   }
 });
 
+test('orchestrator prioritizes high-risk tasks for heavy workers without overriding project rules or parked assignments', async () => {
+  const { readFileSync } = await import('node:fs');
+  const { instructions } = JSON.parse(readFileSync('agents/orchestrator.json', 'utf8'));
+  assert.match(instructions, /Follow the project's rules first/);
+  assert.match(instructions, /worker-heavy immediately when listed.*filesystem security.*transactions.*races.*across subsystems/);
+  assert.match(instructions, /When resuming a parked issue.*keep that worker/);
+  assert.match(instructions, /disjoint footprints.*overlapping tasks to fill free slots/);
+});
+
 test('workers triage incidental findings before reporting defects, including on resume', async () => {
   const { readFileSync } = await import('node:fs');
   const worker = JSON.parse(readFileSync('agents/worker.json', 'utf8'));
@@ -1116,6 +1127,9 @@ test('workers triage incidental findings before reporting defects, including on 
     assert.doesNotMatch(prompt, /An unrelated problem or an improvement idea: a separate issue/);
     assert.match(prompt, /introduced or worsened by this branch/);
     assert.match(prompt, /small related fixes.*pre-existing/);
+    assert.match(prompt, /After a clean review.*independent pre-existing.*unsafe delivery/);
+    assert.match(prompt, /same root cause survives two fixes.*advisor/);
+    assert.match(prompt, /baton-check --review/);
     assert.match(prompt, /optional ideas.*unconfirmed.*comment only/);
     assert.match(prompt, /significant independent problem.*same root cause.*why separate work is necessary/);
     assert.match(prompt, /safe delivery.*lific search.*lific issue report/);
@@ -1228,6 +1242,27 @@ test('wave: in a project with `overlap`, overlapping issues are offered side by 
   const i = { ...waiting[1], title: 'T', shares: clashes(waiting[1], [run, ...waiting]) };
   assert.equal(offered(i, 'o/r', undefined, () => 'done'),
     '## OS-3 [o/r] T\nstatus: todo (not started); labels: -; footprint: src/a.js, src/b.js (overlaps OS-1, OS-2); blockers: none\n');
+});
+
+test('soft overlap prefers disjoint work beyond the window, filling spare places in board order', () => {
+  const held = [issue('OS-1', { fp: 'src/a.js' }), issue('OS-2', { fp: 'src/shared' })];
+  const todo = ['src/a.js', 'src/b.js', 'src/b.js', 'src/shared', 'src/c.js'].map((fp, n) => issue('OS-' + (n + 3), { fp }));
+  todo.push(issue('OTHER-1', { fp: 'src/a.js' }, [], 'other'));
+  const prefer = (i, taken) => !clashes(i, [...held, ...taken], ['src/shared']).length;
+  const offeredKeys = (max, parked = () => false) => offer(todo, () => true, parked, max, prefer).map(i => i.identifier);
+  assert.deepEqual(offeredKeys(3), ['OS-4', 'OS-6', 'OS-7']);
+  assert.deepEqual(offeredKeys(5), ['OS-4', 'OS-6', 'OS-7', 'OTHER-1', 'OS-3']);
+  assert.deepEqual(offeredKeys(2, i => i === todo[2]), ['OS-5', 'OS-6', 'OS-7']);
+  assert.deepEqual(offer(todo.slice(0, 1), () => true, () => false, 1, prefer), todo.slice(0, 1));
+  assert.deepEqual(offer(todo, i => i !== todo[0], () => false, 6, prefer).at(-1), todo[2]);
+});
+
+test('soft overlap does not trigger extra footprint estimates after filling the fallback window', () => {
+  const todo = [issue('OS-1', { fp: 'src/a' }), issue('OS-2'), issue('OS-3', { fp: 'src/b' })];
+  const asked = [];
+  const waiting = offer(todo, i => (asked.push(i.identifier), true), () => false, 1, i => i !== todo[0]);
+  assert.deepEqual(asked, ['OS-1', 'OS-3']);
+  assert.deepEqual(waiting, [todo[2]]);
 });
 
 test('wave: a round that started nothing is asked again from the top after each pause, a limited number of times', () => {
